@@ -192,6 +192,60 @@ describe('CapabilityControls', () => {
     });
   });
 
+  it('allows enabling a capability under routing when the sum exceeds budget', async () => {
+    const user = userEvent.setup();
+    // Routing reports `used` as the largest single capability (77 = grafana +
+    // internal tools). Enabling ONTAP (67 tools) makes the largest 77, which
+    // still fits, so it must not be flagged even though 77 + 67 > 128.
+    const caps: Capability[] = [
+      { ...mockCapabilities[0], state: 'ask-on-write', tools_count: 63, read_only_tools_count: 63 },
+      { ...mockCapabilities[1], available: true, tools_count: 67, read_only_tools_count: 6 },
+    ];
+    render(
+      <CapabilityControls
+        capabilities={caps}
+        onUpdate={onUpdate}
+        mode="read-only"
+        toolBudgets={{
+          read_only: { used: 77, max: 128 },
+          read_write: { used: 77, max: 128 },
+          routing: true,
+        }}
+      />
+    );
+    await user.click(screen.getByLabelText('Capability settings'));
+
+    await waitFor(() => {
+      expect(screen.getByText('Tool budget (read-only)')).toBeDefined();
+    });
+    expect(screen.queryByText('over budget')).toBeNull();
+  });
+
+  it('still blocks under routing when one capability alone exceeds budget', async () => {
+    const user = userEvent.setup();
+    const caps: Capability[] = [
+      { ...mockCapabilities[0], state: 'ask-on-write', tools_count: 10, read_only_tools_count: 10 },
+      { ...mockCapabilities[1], available: true, tools_count: 140, read_only_tools_count: 140 },
+    ];
+    render(
+      <CapabilityControls
+        capabilities={caps}
+        onUpdate={onUpdate}
+        mode="read-only"
+        toolBudgets={{
+          read_only: { used: 10, max: 128 },
+          read_write: { used: 10, max: 128 },
+          routing: true,
+        }}
+      />
+    );
+    await user.click(screen.getByLabelText('Capability settings'));
+
+    await waitFor(() => {
+      expect(screen.getByText('over budget')).toBeDefined();
+    });
+  });
+
   it('surfaces capabilityError to the user', async () => {
     const user = userEvent.setup();
     const onClear = vi.fn();

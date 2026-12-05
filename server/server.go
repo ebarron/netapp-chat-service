@@ -617,6 +617,10 @@ func (s *Server) GetChatCapabilities(w http.ResponseWriter, r *http.Request) {
 		"tool_budgets": map[string]any{
 			"read_only":  map[string]int{"used": usedReadOnly, "max": agent.MaxToolsPerRequest},
 			"read_write": map[string]int{"used": usedReadWrite, "max": agent.MaxToolsPerRequest},
+			// routing tells the UI that `used` is the largest single capability
+			// rather than the sum, so enabling a capability only raises it when
+			// that capability is larger than the current figure.
+			"routing": routingOn,
 		},
 	})
 }
