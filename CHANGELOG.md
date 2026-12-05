@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `GET /chat/capabilities` now includes `tool_budgets.routing`, `true` when
+  in-band tool routing is on. With routing, `used` is the largest single
+  capability rather than the sum, and clients need the flag to predict the
+  effect of enabling a capability.
+
 ## v0.3.2
 
 ### Added

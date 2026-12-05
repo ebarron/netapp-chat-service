@@ -215,6 +215,7 @@ func TestRoutingBudgetReportsMaxNotSum(t *testing.T) {
 				Used int `json:"used"`
 				Max  int `json:"max"`
 			} `json:"read_write"`
+			Routing bool `json:"routing"`
 		} `json:"tool_budgets"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
@@ -224,14 +225,23 @@ func TestRoutingBudgetReportsMaxNotSum(t *testing.T) {
 		t.Errorf("routed used = %d, want %d (max single cap, not sum %d)",
 			resp.ToolBudgets.ReadWrite.Used, per, per*2)
 	}
+	// The UI needs this flag to know that `used` is a max, not a sum, so it
+	// can predict the effect of enabling a capability.
+	if !resp.ToolBudgets.Routing {
+		t.Error("tool_budgets.routing = false, want true with in-band routing on")
+	}
 
 	// Sanity: with routing OFF the same deployment reports the sum.
 	srvOff := routingBudgetServer(per, capability.StateAllow, false)
 	wOff := httptest.NewRecorder()
 	srvOff.GetChatCapabilities(wOff, httptest.NewRequest(http.MethodGet, "/chat/capabilities?mode=read-write", nil))
+	resp.ToolBudgets.Routing = true
 	_ = json.Unmarshal(wOff.Body.Bytes(), &resp)
 	if resp.ToolBudgets.ReadWrite.Used != per*2 {
 		t.Errorf("non-routed used = %d, want %d (sum)", resp.ToolBudgets.ReadWrite.Used, per*2)
+	}
+	if resp.ToolBudgets.Routing {
+		t.Error("tool_budgets.routing = true, want false with routing off")
 	}
 }
 

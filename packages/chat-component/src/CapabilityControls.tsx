@@ -66,7 +66,13 @@ export function CapabilityControls({
     // here using the larger possible count so we never under-warn — the
     // user can still attempt and the server will reject with a message.
     const add = mode === 'read-write' ? cap.tools_count : Math.max(cap.read_only_tools_count, cap.tools_count);
-    return budget.used + add > budget.max;
+    // With in-band routing the server reports `used` as the largest single
+    // capability (the per-turn floor), so enabling this one only raises it
+    // when this capability is larger. Summing here would block capabilities
+    // the server accepts. The server re-checks on POST and rejects with a
+    // message if the change still doesn't fit.
+    const projected = toolBudgets?.routing ? Math.max(budget.used, add) : budget.used + add;
+    return projected > budget.max;
   };
 
   return (

@@ -54,6 +54,12 @@ export interface ToolBudget {
 export interface ToolBudgets {
   read_only: { used: number; max: number };
   read_write: { used: number; max: number };
+  /**
+   * True when in-band tool routing is on. `used` is then the largest single
+   * capability rather than the sum across enabled capabilities. Absent on
+   * servers that predate this flag, which are treated as summing.
+   */
+  routing?: boolean;
 }
 
 /** A pending tool approval event from the SSE stream. */

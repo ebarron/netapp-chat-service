@@ -4,6 +4,14 @@ All notable changes to `@edjbarron/netapp-chat-component` are documented in this
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Enabling a capability no longer shows "over budget" when in-band tool routing is on.** With routing, the server reports `tool_budgets.used` as the largest single capability rather than the sum, but the capability toggle pre-check always added the capability's tools to `used`. A large but routable server (e.g. ONTAP with 67 tools beside Grafana) was therefore disabled even though the server would accept it. The pre-check now takes the max when `tool_budgets.routing` is `true`. Servers that omit the flag keep the summing behavior.
+
+### Added
+- `ToolBudgets.routing?: boolean` mirrors the server's `tool_budgets.routing` flag.
+
 ## [0.6.1] - 2026-11-03
 
 ### Added
