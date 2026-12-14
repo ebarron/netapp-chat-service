@@ -36,8 +36,8 @@ func (s *StaticDiscoverer) Discover(_ context.Context) ([]ServerConfig, error) {
 //   - mcp.endpoint        — HTTP endpoint URL (e.g. "http://harvest-mcp:8082")
 //   - mcp.capability      — capability ID (optional, e.g. "harvest")
 //   - mcp.read_only_tools — comma-separated allowlist of tool names to treat
-//                          as read-only when an MCP server doesn't publish
-//                          ToolAnnotations.ReadOnlyHint (optional)
+//     as read-only when an MCP server doesn't publish
+//     ToolAnnotations.ReadOnlyHint (optional)
 //
 // Only running containers are considered.
 type DockerDiscoverer struct {
@@ -197,11 +197,7 @@ func (r *Router) reconcile(ctx context.Context, discoverer Discoverer) {
 		return
 	}
 
-	// Build set of discovered server names.
-	want := make(map[string]ServerConfig, len(discovered))
-	for _, s := range discovered {
-		want[s.Name] = s
-	}
+	want := uniqueServerConfigs(r.logger, discovered)
 
 	// Disconnect servers that are no longer discovered.
 	current := r.ConnectedServers()
@@ -244,20 +240,39 @@ func (r *Router) reconcile(ctx context.Context, discoverer Discoverer) {
 	}
 }
 
+// Do not let discovery order select which endpoint owns a configured ID.
+func uniqueServerConfigs(logger *slog.Logger, servers []ServerConfig) map[string]ServerConfig {
+	configs := make(map[string]ServerConfig, len(servers))
+	conflicts := make(map[string]bool)
+	for _, cfg := range servers {
+		if conflicts[cfg.Name] {
+			continue
+		}
+		if prev, ok := configs[cfg.Name]; ok && !serverConfigsEqual(prev, cfg) {
+			logger.Error("conflicting MCP server configurations for one ID, skipping", "server", cfg.Name)
+			delete(configs, cfg.Name)
+			conflicts[cfg.Name] = true
+			continue
+		}
+		configs[cfg.Name] = cfg
+	}
+	return configs
+}
+
 // serverConfigsEqual reports whether two ServerConfig values are equivalent
 // for the purpose of detecting whether a reconnect is required.
 func serverConfigsEqual(a, b ServerConfig) bool {
 	if a.Name != b.Name || a.Endpoint != b.Endpoint {
 		return false
 	}
-	if !stringSlicesEqual(a.ReadOnlyTools, b.ReadOnlyTools) {
+	if !stringSlicesEqual(a.ReadOnlyTools, b.ReadOnlyTools) || !stringSlicesEqual(a.ForwardHeaders, b.ForwardHeaders) {
 		return false
 	}
 	if len(a.Headers) != len(b.Headers) {
 		return false
 	}
 	for k, v := range a.Headers {
-		if b.Headers[k] != v {
+		if val, ok := b.Headers[k]; !ok || val != v {
 			return false
 		}
 	}

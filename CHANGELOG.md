@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.4.0
+
+### Added
+
+- MCP tools with the same original name now get distinct, stable,
+  provider-safe IDs based on their configured server IDs. Non-colliding
+  tools keep their bare names by default. Ambiguous bare calls fail without
+  contacting an upstream server.
+- Chat binds each offered tool to its server through capability filtering,
+  `load_tools`, approvals, and execution. Pending approvals cannot follow a
+  replaced target. Existing SSE fields are unchanged; tool events can also
+  include `server_id` and `tool_call_id`.
+- Embedded workflows can use `Router.LookupTool(serverID, originalName)` to
+  inspect a schema and call that exact tool. Existing `ToolRouter`
+  implementations and default write settings are unchanged.
+
 ## v0.3.2
 
 ### Added

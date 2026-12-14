@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -54,6 +55,7 @@ type ChatDeps struct {
 type PendingApproval struct {
 	ID         string          `json:"approval_id"`
 	Capability string          `json:"capability"`
+	ServerID   string          `json:"server_id,omitempty"`
 	ToolName   string          `json:"tool"`
 	Params     json.RawMessage `json:"params"`
 	Desc       string          `json:"description"`
@@ -466,26 +468,33 @@ func (s *Server) PostChatMessage(w http.ResponseWriter, r *http.Request) {
 	activeContexts.Store(sess.ID, cancel)
 	defer activeContexts.Delete(sess.ID)
 
-	approvalFunc := func(capID, toolName string, tc llm.ToolCall) bool {
+	approvalFunc := func(capID, serverID string, tc llm.ToolCall) bool {
 		approvalID := randomID()
+		target := capID
+		if serverID != "" && serverID != capID {
+			target = fmt.Sprintf("%s (%s)", capID, serverID)
+		}
 		pa := &PendingApproval{
 			ID:         approvalID,
 			Capability: capID,
-			ToolName:   toolName,
+			ServerID:   serverID,
+			ToolName:   tc.Name,
 			Params:     tc.Input,
-			Desc:       fmt.Sprintf("%s → %s", capID, toolName),
+			Desc:       fmt.Sprintf("%s → %s", target, tc.Name),
 			resultCh:   make(chan bool, 1),
 		}
 		pendingApprovals.Store(approvalID, pa)
 
-		emit("tool_approval_required", map[string]any{
+		event := map[string]any{
 			"type":        "tool_approval_required",
 			"approval_id": approvalID,
 			"capability":  capID,
-			"tool":        toolName,
+			"tool":        tc.Name,
 			"params":      tc.Input,
 			"description": pa.Desc,
-		})
+		}
+		addToolCorrelation(event, serverID, tc.ID)
+		emit("tool_approval_required", event)
 
 		select {
 		case approved := <-pa.resultCh:
@@ -543,7 +552,7 @@ func (s *Server) GetChatCapabilities(w http.ResponseWriter, r *http.Request) {
 		mode = "read-only"
 	}
 
-	caps := s.deps.Capabilities
+	caps := slices.Clone(s.deps.Capabilities)
 	router := s.deps.Router
 
 	connectedServers := router.ConnectedServers()
@@ -554,13 +563,12 @@ func (s *Server) GetChatCapabilities(w http.ResponseWriter, r *http.Request) {
 
 	// Group all router tools by server name so we can compute totals and
 	// read-only counts per capability without scanning N×M times.
-	allTools := router.Tools()
-	toolMap := router.ToolMap()
+	catalog := agent.MCPToolCatalog(router, s.deps.ExtraTools)
 	type counts struct{ total, readOnly int }
 	perServer := make(map[string]*counts)
-	for _, t := range allTools {
-		srv, ok := toolMap[t.Name]
-		if !ok {
+	for _, route := range catalog {
+		srv := route.ServerID
+		if srv == "" {
 			continue
 		}
 		c := perServer[srv]
@@ -569,7 +577,7 @@ func (s *Server) GetChatCapabilities(w http.ResponseWriter, r *http.Request) {
 			perServer[srv] = c
 		}
 		c.total++
-		if t.ReadOnlyHint {
+		if route.Definition.ReadOnlyHint {
 			c.readOnly++
 		}
 	}
@@ -594,8 +602,8 @@ func (s *Server) GetChatCapabilities(w http.ResponseWriter, r *http.Request) {
 	// legitimate multi-server deployments that only ever send a routed subset
 	// per turn. See docs/high-tool-count-scaling.md.
 	routingOn := s.deps.ToolRoutingMode == agent.ToolRoutingInBand
-	roTotal, roPerCap := computeToolBudget(caps, "read-only", router)
-	rwTotal, rwPerCap := computeToolBudget(caps, "read-write", router)
+	roTotal, roPerCap := computeToolBudget(caps, "read-only", catalog)
+	rwTotal, rwPerCap := computeToolBudget(caps, "read-write", catalog)
 	usedReadOnly := effectiveToolBudget(roTotal, roPerCap, routingOn)
 	usedReadWrite := effectiveToolBudget(rwTotal, rwPerCap, routingOn)
 
@@ -666,7 +674,7 @@ func (s *Server) PostChatCapabilities(w http.ResponseWriter, r *http.Request) {
 	// Compute the resulting tool count. With in-band routing on, the binding
 	// limit is the largest single capability (what the model loads per turn),
 	// not the sum across enabled capabilities.
-	total, perCap := computeToolBudget(proposed, mode, s.deps.Router)
+	total, perCap := computeToolBudget(proposed, mode, agent.MCPToolCatalog(s.deps.Router, s.deps.ExtraTools))
 	routingOn := s.deps.ToolRoutingMode == agent.ToolRoutingInBand
 	used := effectiveToolBudget(total, perCap, routingOn)
 	if used > agent.MaxToolsPerRequest {
@@ -713,7 +721,7 @@ func (s *Server) PostChatCapabilities(w http.ResponseWriter, r *http.Request) {
 // the LLM given the supplied capability states and mode, plus a per-capability
 // breakdown for diagnostics. Internal tools are not counted here — they
 // account for a small fixed overhead (typically 3-7).
-func computeToolBudget(caps []capability.Capability, mode string, router mcpclient.ToolRouter) (int, map[string]int) {
+func computeToolBudget(caps []capability.Capability, mode string, catalog []mcpclient.ToolRoute) (int, map[string]int) {
 	srvToCap := make(map[string]string, len(caps))
 	off := make(map[string]bool, len(caps))
 	askOnWrite := make(map[string]bool, len(caps))
@@ -729,10 +737,8 @@ func computeToolBudget(caps []capability.Capability, mode string, router mcpclie
 
 	perCap := make(map[string]int)
 	total := 0
-	toolMap := router.ToolMap()
-	for _, t := range router.Tools() {
-		srv := toolMap[t.Name]
-		capID, ok := srvToCap[srv]
+	for _, route := range catalog {
+		capID, ok := srvToCap[route.ServerID]
 		if !ok || off[capID] {
 			continue
 		}
@@ -740,7 +746,7 @@ func computeToolBudget(caps []capability.Capability, mode string, router mcpclie
 		// read-write OR this capability is ask-on-write (writes are sent
 		// to the LLM in both cases).
 		allowWrites := mode == "read-write" || askOnWrite[capID]
-		if !allowWrites && !t.ReadOnlyHint {
+		if !allowWrites && !route.Definition.ReadOnlyHint {
 			continue
 		}
 		perCap[capID]++
@@ -756,7 +762,7 @@ func computeToolBudget(caps []capability.Capability, mode string, router mcpclie
 // annotated server (ReadOnlyHint) presents a smaller group and the model is
 // never offered tools it cannot call this turn. ask-on-write capabilities
 // surface their writes regardless of mode, matching filteredTools().
-func buildRoutingGroups(caps []capability.Capability, capStates map[string]capability.State, mode string, connected map[string]bool, toolServerMap map[string]string, router mcpclient.ToolRouter, expandThreshold int) []capability.Group {
+func buildRoutingGroups(caps []capability.Capability, capStates map[string]capability.State, mode string, connected map[string]bool, toolServerMap map[string]string, catalog []mcpclient.ToolRoute, expandThreshold int) []capability.Group {
 	groupEnabled := make(map[string]bool, len(caps))
 	askOnWrite := make(map[string]bool, len(caps))
 	for _, c := range caps {
@@ -768,7 +774,8 @@ func buildRoutingGroups(caps []capability.Capability, capStates map[string]capab
 		}
 	}
 	toolsByCap := make(map[string][]capability.ToolInfo)
-	for _, t := range router.Tools() {
+	for _, route := range catalog {
+		t := route.Definition
 		capID, ok := toolServerMap[t.Name]
 		if !ok {
 			continue
@@ -904,10 +911,16 @@ func RunChat(ctx context.Context, deps *ChatDeps, req ChatMessageRequest, emit C
 
 // RunChatWithOptions runs the agent loop with additive per-run options.
 func RunChatWithOptions(ctx context.Context, deps *ChatDeps, req ChatMessageRequest, emit ChatEmitter, approvalFunc func(capID, toolName string, tc llm.ToolCall) bool, runOpts RunChatOptions) {
-	runChatWithOptions(ctx, deps, req, emit, approvalFunc, runOpts, nil, false)
+	var approve func(capID, serverID string, tc llm.ToolCall) bool
+	if approvalFunc != nil {
+		approve = func(capID, _ string, tc llm.ToolCall) bool {
+			return approvalFunc(capID, tc.Name, tc)
+		}
+	}
+	runChatWithOptions(ctx, deps, req, emit, approve, runOpts, nil, false)
 }
 
-func runChatWithOptions(ctx context.Context, deps *ChatDeps, req ChatMessageRequest, emit ChatEmitter, approvalFunc func(capID, toolName string, tc llm.ToolCall) bool, runOpts RunChatOptions, sess *session.Session, turnAcquired bool) {
+func runChatWithOptions(ctx context.Context, deps *ChatDeps, req ChatMessageRequest, emit ChatEmitter, approvalFunc func(capID, serverID string, tc llm.ToolCall) bool, runOpts RunChatOptions, sess *session.Session, turnAcquired bool) {
 	deps.Logger.Info("user prompt", "message", req.Message, "mode", req.Mode, "session", req.SessionID)
 
 	// The canvas caps apply wherever the request came from, not just from
@@ -971,8 +984,10 @@ func runChatWithOptions(ctx context.Context, deps *ChatDeps, req ChatMessageRequ
 
 	// Pre-match: if the user message matches an interest trigger, narrow
 	// tools to only the capabilities the interest requires.
+	interestScoped := false
 	if deps.Catalog != nil {
 		if matched := deps.Catalog.Match(req.Message, enabledCaps); matched != nil {
+			interestScoped = true
 			required := make(map[string]bool, len(matched.Meta.Requires))
 			for _, r := range matched.Meta.Requires {
 				required[r] = true
@@ -993,13 +1008,6 @@ func runChatWithOptions(ctx context.Context, deps *ChatDeps, req ChatMessageRequ
 	for _, cap := range deps.Capabilities {
 		serverToCap[cap.ServerName] = cap.ID
 	}
-	toolServerMap := make(map[string]string)
-	for toolName, serverName := range deps.Router.ToolMap() {
-		if capID, ok := serverToCap[serverName]; ok {
-			toolServerMap[toolName] = capID
-		}
-	}
-
 	// Build interest index and internal tools from the catalog.
 	var interestIndex string
 	var internalTools map[string]agent.InternalTool
@@ -1040,6 +1048,19 @@ func runChatWithOptions(ctx context.Context, deps *ChatDeps, req ChatMessageRequ
 		internalTools[name] = tool
 	}
 
+	catalog := agent.MCPToolCatalog(deps.Router, internalTools)
+	toolServerMap := make(map[string]string, len(catalog))
+	scoped := catalog[:0]
+	for _, route := range catalog {
+		if capID, ok := serverToCap[route.ServerID]; ok {
+			toolServerMap[route.Definition.Name] = capID
+		} else if interestScoped {
+			continue
+		}
+		scoped = append(scoped, route)
+	}
+	catalog = scoped
+
 	// In-band tool routing (S7a): derive the capability group menu from the
 	// currently-enabled capabilities (connected AND not turned off — this
 	// reflects any interest pre-match narrowing above, so the two compose) and
@@ -1048,7 +1069,7 @@ func runChatWithOptions(ctx context.Context, deps *ChatDeps, req ChatMessageRequ
 	var groupIndex string
 	var groups []capability.Group
 	if deps.ToolRoutingMode == agent.ToolRoutingInBand {
-		groups = buildRoutingGroups(deps.Capabilities, capStates, mode, connectedServers, toolServerMap, deps.Router, deps.ToolRoutingExpandThreshold)
+		groups = buildRoutingGroups(deps.Capabilities, capStates, mode, connectedServers, toolServerMap, catalog, deps.ToolRoutingExpandThreshold)
 		groupIndex = capability.RenderGroupIndex(groups)
 	}
 
@@ -1058,8 +1079,10 @@ func runChatWithOptions(ctx context.Context, deps *ChatDeps, req ChatMessageRequ
 		agent.WithModel(deps.Model),
 		agent.WithLogger(deps.Logger),
 		agent.WithCapabilityFilter(capStates, mode),
+		agent.WithToolCatalog(catalog),
 		agent.WithToolServerMap(toolServerMap),
 		agent.WithInternalTools(internalTools),
+		agent.WithServerApprovalFunc(approvalFunc),
 	}
 	if deps.ToolRoutingMode == agent.ToolRoutingInBand {
 		opts = append(opts, agent.WithToolRouting(
@@ -1070,10 +1093,6 @@ func runChatWithOptions(ctx context.Context, deps *ChatDeps, req ChatMessageRequ
 		opts = append(opts, agent.WithTerminalToolPolicy(runOpts.TerminalToolPolicy))
 	}
 	ag := agent.New(deps.Provider, deps.Router, opts...)
-
-	if approvalFunc != nil {
-		ag.ApprovalFunc = approvalFunc
-	}
 
 	// Collect assistant response text for session history. A builder, not
 	// `text += evt.Text`: one EventText arrives per streamed delta, and
@@ -1104,6 +1123,7 @@ func runChatWithOptions(ctx context.Context, deps *ChatDeps, req ChatMessageRequ
 				params["params"] = evt.ToolCall.Input
 				params["capability"] = evt.Capability
 			}
+			addToolCorrelation(params, evt.ServerID, evt.ToolCallID)
 			emit("tool_call", params)
 
 		case agent.EventToolApprovalRequired:
@@ -1117,19 +1137,23 @@ func runChatWithOptions(ctx context.Context, deps *ChatDeps, req ChatMessageRequ
 			})
 
 		case agent.EventToolResult:
-			emit("tool_result", map[string]any{
+			params := map[string]any{
 				"type":   "tool_result",
 				"tool":   evt.ToolName,
 				"result": evt.ToolResult,
-			})
+			}
+			addToolCorrelation(params, evt.ServerID, evt.ToolCallID)
+			emit("tool_result", params)
 
 		case agent.EventToolError:
 			slog.Warn("tool call failed", "tool", evt.ToolName, "error", evt.Error)
-			emit("tool_result", map[string]any{
+			params := map[string]any{
 				"type":  "tool_error",
 				"tool":  evt.ToolName,
 				"error": evt.Error,
-			})
+			}
+			addToolCorrelation(params, evt.ServerID, evt.ToolCallID)
+			emit("tool_result", params)
 
 		case agent.EventTextClear:
 			assistantText.Reset()
@@ -1192,6 +1216,15 @@ func runChatWithOptions(ctx context.Context, deps *ChatDeps, req ChatMessageRequ
 			}
 		}
 		sess.AddMessage(llm.Message{Role: llm.RoleAssistant, Content: text})
+	}
+}
+
+func addToolCorrelation(event map[string]any, serverID, callID string) {
+	if serverID != "" {
+		event["server_id"] = serverID
+	}
+	if callID != "" {
+		event["tool_call_id"] = callID
 	}
 }
 

@@ -285,7 +285,8 @@ func TestRoutingMenuRespectsReadOnlyMode(t *testing.T) {
 	connected := map[string]bool{"harvest-mcp": true}
 	tsm := map[string]string{"get_thing": "harvest", "write_thing": "harvest"}
 
-	ro := buildRoutingGroups(caps, capStates, "read-only", connected, tsm, router, 0)
+	catalog := mcpclient.SnapshotTools(router)
+	ro := buildRoutingGroups(caps, capStates, "read-only", connected, tsm, catalog, 0)
 	if len(ro) != 1 {
 		t.Fatalf("read-only: got %d groups, want 1", len(ro))
 	}
@@ -293,7 +294,7 @@ func TestRoutingMenuRespectsReadOnlyMode(t *testing.T) {
 		t.Errorf("read-only menu tools = %v, want [get_thing] (write tool dropped)", ro[0].ToolNames)
 	}
 
-	rw := buildRoutingGroups(caps, capStates, "read-write", connected, tsm, router, 0)
+	rw := buildRoutingGroups(caps, capStates, "read-write", connected, tsm, catalog, 0)
 	if len(rw) != 1 || len(rw[0].ToolNames) != 2 {
 		t.Errorf("read-write menu tools = %v, want both tools", rw[0].ToolNames)
 	}
@@ -322,7 +323,7 @@ func TestRoutingMenuExpandsOversizedGroup(t *testing.T) {
 	connected := map[string]bool{"ontap-mcp": true, "jira-mcp": true}
 	tsm := map[string]string{"ontap_a": "ontap", "ontap_b": "ontap", "ontap_c": "ontap", "jira_search": "jira"}
 
-	groups := buildRoutingGroups(caps, capStates, "read-only", connected, tsm, router, 2)
+	groups := buildRoutingGroups(caps, capStates, "read-only", connected, tsm, mcpclient.SnapshotTools(router), 2)
 	byID := map[string]capability.Group{}
 	for _, g := range groups {
 		byID[g.ID] = g

@@ -6,6 +6,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -132,8 +133,10 @@ type Event struct {
 	Error      string          `json:"error,omitempty"`       // for EventToolError, EventError
 	Capability string          `json:"capability,omitempty"`  // MCP capability ID (Phase 2)
 	ApprovalID string          `json:"approval_id,omitempty"` // for EventToolApprovalRequired (Phase 2)
-	Canvas     *CanvasPayload  `json:"canvas,omitempty"`      // for EventCanvasOpen
-	OpenNav    *OpenNavPayload `json:"open_nav,omitempty"`    // for EventOpenNav
+	ServerID   string          `json:"server_id,omitempty"`   // configured MCP server ID
+	ToolCallID string          `json:"tool_call_id,omitempty"`
+	Canvas     *CanvasPayload  `json:"canvas,omitempty"`   // for EventCanvasOpen
+	OpenNav    *OpenNavPayload `json:"open_nav,omitempty"` // for EventOpenNav
 }
 
 // CanvasPayload holds the data for a canvas_open SSE event.
@@ -245,7 +248,9 @@ type Agent struct {
 	ToolServerMap map[string]string
 	// ApprovalFunc is called when a tool requires user approval (Ask mode).
 	// It returns true if approved. If nil, ask-mode tools are auto-approved.
-	ApprovalFunc func(capID, toolName string, tc llm.ToolCall) bool
+	ApprovalFunc       func(capID, toolName string, tc llm.ToolCall) bool
+	serverApprovalFunc func(capID, serverID string, tc llm.ToolCall) bool
+	toolCatalog        []mcpclient.ToolRoute
 	// InternalTools are handled locally by the agent, not routed through MCP.
 	// Keyed by tool name.
 	InternalTools map[string]InternalTool
@@ -285,6 +290,8 @@ type Agent struct {
 	// turn via load_tools(tools:[…]) (S8 intra-group selection). A tool here is
 	// activated without activating its whole group.
 	loadedTools map[string]bool
+	// loadableTools is the policy-filtered catalog pinned for this run.
+	loadableTools map[string]bool
 	// stats accumulates per-run routing telemetry (Layer 5).
 	stats RoutingStats
 }
@@ -379,6 +386,18 @@ func WithApprovalFunc(fn func(capID, toolName string, tc llm.ToolCall) bool) Opt
 	return func(a *Agent) { a.ApprovalFunc = fn }
 }
 
+// WithServerApprovalFunc supplies the configured server ID to the approval
+// callback. It takes precedence over the legacy ApprovalFunc.
+func WithServerApprovalFunc(fn func(capID, serverID string, tc llm.ToolCall) bool) Option {
+	return func(a *Agent) { a.serverApprovalFunc = fn }
+}
+
+// WithToolCatalog uses a shared snapshot when the host builds its capability
+// mapping and routing menu before starting the agent.
+func WithToolCatalog(routes []mcpclient.ToolRoute) Option {
+	return func(a *Agent) { a.toolCatalog = routes }
+}
+
 // WithInternalTools registers tools that the agent handles locally
 // instead of routing through MCP.
 func WithInternalTools(tools map[string]InternalTool) Option {
@@ -445,6 +464,9 @@ func WithToolRouting(mode string, groups []capability.Group, alwaysOn []string, 
 //  5. Repeat until the LLM produces a text-only response or max iterations
 //  6. Emit EventDone
 func (a *Agent) Run(ctx context.Context, messages []llm.Message, emit func(Event)) {
+	// Appending the working tool-call history must not overwrite the caller's
+	// session backing array (or be overwritten when it commits the turn).
+	messages = messages[:len(messages):len(messages)]
 	// Wrap emit with a canvas fence interceptor so that canvas-object-detail
 	// and canvas-dashboard code fences are converted to EventCanvasOpen events.
 	originalEmit := emit
@@ -471,6 +493,13 @@ func (a *Agent) Run(ctx context.Context, messages []llm.Message, emit func(Event
 	// Defer a final flush in case the stream ends mid-buffer.
 	defer interceptor.Flush()
 
+	catalog := a.snapshotTools()
+	eligible := a.eligibleTools(catalog)
+	owners := make(map[string]int, len(catalog))
+	for _, tool := range catalog {
+		owners[tool.OriginalName]++
+	}
+
 	// Reset per-run in-band routing state (the agent is normally built fresh
 	// per message, but resetting keeps reuse deterministic) and arrange to
 	// emit routing telemetry when the run ends.
@@ -478,12 +507,21 @@ func (a *Agent) Run(ctx context.Context, messages []llm.Message, emit func(Event
 		a.routingMu.Lock()
 		a.loadedGroups = make(map[string]bool)
 		a.loadedTools = make(map[string]bool)
+		a.loadableTools = make(map[string]bool, len(eligible))
+		for _, route := range eligible {
+			a.loadableTools[route.Definition.Name] = true
+		}
 		a.stats = RoutingStats{Mode: a.ToolRoutingMode, GroupsOffered: len(a.groups)}
 		a.routingMu.Unlock()
 		defer a.logRoutingStats()
+		defer func() {
+			a.routingMu.Lock()
+			a.loadableTools = nil
+			a.routingMu.Unlock()
+		}()
 	}
 
-	tools, err := a.filteredTools()
+	tools, offers, err := a.toolOffers(eligible)
 	if err != nil {
 		a.Logger.Error("filteredTools failed", "error", err)
 		emit(Event{Type: EventError, Error: err.Error()})
@@ -573,7 +611,9 @@ func (a *Agent) Run(ctx context.Context, messages []llm.Message, emit func(Event
 							"iteration", iteration+1,
 							"tool", ev.ToolCall.Name, "args", ev.ToolCall.Input, "elapsed", time.Since(llmStart).Round(time.Millisecond),
 						)
-						pendingToolCalls = append(pendingToolCalls, *ev.ToolCall)
+						tc := *ev.ToolCall
+						tc.Input = bytes.Clone(tc.Input)
+						pendingToolCalls = append(pendingToolCalls, tc)
 					}
 
 				case llm.EventDone:
@@ -681,6 +721,7 @@ func (a *Agent) Run(ctx context.Context, messages []llm.Message, emit func(Event
 			index            int
 			message          llm.Message
 			events           []Event
+			serverID         string
 			isError          bool
 			terminalEligible bool
 			terminalValid    bool
@@ -696,13 +737,25 @@ func (a *Agent) Run(ctx context.Context, messages []llm.Message, emit func(Event
 			go func(idx int, tc llm.ToolCall) {
 				defer wg.Done()
 				tr := toolResult{index: idx}
+				offer, offered := offers[tc.Name]
+				if !offered {
+					detail := fmt.Sprintf("Tool %q was not offered in this request; use an exact name from the current tool list", tc.Name)
+					if owners[tc.Name] > 1 {
+						detail = fmt.Sprintf("Ambiguous MCP tool %q; use an offered server-qualified ID", tc.Name)
+					}
+					tr.events = []Event{{Type: EventToolError, ToolName: tc.Name, Error: detail}}
+					tr.message = llm.Message{Role: llm.RoleTool, Content: detail, ToolCallID: tc.ID}
+					tr.isError = true
+					results[idx] = tr
+					return
+				}
 				if a.terminalToolPolicy != nil {
 					tr.terminalEligible = a.terminalToolPolicy(tc.Name)
 				}
 				toolStart := time.Now()
 
 				// Check if this is an internal tool (handled locally, not via MCP).
-				if it, ok := a.InternalTools[tc.Name]; ok {
+				if it := offer.internal; it != nil {
 					tr.events = append(tr.events, Event{
 						Type:     EventToolStart,
 						ToolCall: &tc,
@@ -776,11 +829,8 @@ func (a *Agent) Run(ctx context.Context, messages []llm.Message, emit func(Event
 					return
 				}
 
-				// Determine the capability for this tool.
-				capID := ""
-				if a.ToolServerMap != nil {
-					capID = a.ToolServerMap[tc.Name]
-				}
+				route, capID := offer.route, offer.capID
+				tr.serverID = route.ServerID
 
 				// Check ask mode: if the capability is in Ask state, request approval.
 				// In StateAskOnWrite, only require approval for write tools (a tool is
@@ -789,27 +839,22 @@ func (a *Agent) Run(ctx context.Context, messages []llm.Message, emit func(Event
 				if a.CapStates != nil && capID != "" {
 					state, ok := a.CapStates[capID]
 					needsApproval := ok && (state == capability.StateAsk ||
-						(state == capability.StateAskOnWrite && !a.isReadOnlyTool(tc.Name)))
-					if needsApproval {
-						if a.ApprovalFunc != nil {
-							approved := a.ApprovalFunc(capID, tc.Name, tc)
-							if !approved {
-								tr.events = append(tr.events, Event{
-									Type:       EventToolError,
-									ToolName:   tc.Name,
-									Capability: capID,
-									Error:      "Tool call denied by user",
-								})
-								tr.message = llm.Message{
-									Role:       llm.RoleTool,
-									Content:    "User denied this tool call.",
-									ToolCallID: tc.ID,
-								}
-								tr.isError = true
-								results[idx] = tr
-								return
-							}
+						(state == capability.StateAskOnWrite && !route.Definition.ReadOnlyHint))
+					if needsApproval && !a.approveTool(capID, route.ServerID, tc) {
+						tr.events = append(tr.events, Event{
+							Type:       EventToolError,
+							ToolName:   tc.Name,
+							Capability: capID,
+							Error:      "Tool call denied by user",
+						})
+						tr.message = llm.Message{
+							Role:       llm.RoleTool,
+							Content:    "User denied this tool call.",
+							ToolCallID: tc.ID,
 						}
+						tr.isError = true
+						results[idx] = tr
+						return
 					}
 				}
 
@@ -820,7 +865,7 @@ func (a *Agent) Run(ctx context.Context, messages []llm.Message, emit func(Event
 					Capability: capID,
 				})
 
-				result, err := a.Router.CallTool(ctx, tc)
+				result, err := route.CallTool(ctx, tc)
 				if err != nil {
 					a.Logger.Warn("tool call failed",
 						"tool", tc.Name,
@@ -920,6 +965,11 @@ func (a *Agent) Run(ctx context.Context, messages []llm.Message, emit func(Event
 		// Emit events and collect messages in original order.
 		for _, tr := range results {
 			for _, ev := range tr.events {
+				switch ev.Type {
+				case EventToolStart, EventToolResult, EventToolError:
+					ev.ToolCallID = pendingToolCalls[tr.index].ID
+					ev.ServerID = tr.serverID
+				}
 				emit(ev)
 			}
 			messages = append(messages, tr.message)
@@ -972,6 +1022,9 @@ func (a *Agent) Run(ctx context.Context, messages []llm.Message, emit func(Event
 		// Track which tools were called and which interests were loaded
 		// for the required-tool enforcement check.
 		for _, tc := range pendingToolCalls {
+			if _, offered := offers[tc.Name]; !offered {
+				continue
+			}
 			calledTools[tc.Name] = true
 			if tc.Name == "get_interest" {
 				var args struct {
@@ -990,14 +1043,14 @@ func (a *Agent) Run(ctx context.Context, messages []llm.Message, emit func(Event
 		// iteration. For mode:off this is never reached and `tools` stays
 		// exactly as computed once before the loop (byte-identical behavior).
 		if a.ToolRoutingMode == ToolRoutingInBand {
-			newTools, ferr := a.filteredTools()
+			newTools, newOffers, ferr := a.toolOffers(eligible)
 			if ferr != nil {
 				a.Logger.Error("filteredTools failed after routing update", "error", ferr)
 				emit(Event{Type: EventError, Error: ferr.Error()})
 				emit(Event{Type: EventDone})
 				return
 			}
-			tools = newTools
+			tools, offers = newTools, newOffers
 		}
 
 		a.Logger.Info("tool round complete",
@@ -1607,69 +1660,60 @@ func marshalToolInput(input json.RawMessage) string {
 	return string(input)
 }
 
-// isReadOnlyTool reports whether the tool with the given name is annotated
-// as read-only by the connected MCP server. Tools that are not present
-// (e.g. internal tools) are reported as not read-only so that ask-on-write
-// errs on the side of prompting.
-func (a *Agent) isReadOnlyTool(name string) bool {
-	for _, t := range a.Router.Tools() {
-		if t.Name == name {
-			return t.ReadOnlyHint
-		}
+func (a *Agent) approveTool(capID, serverID string, tc llm.ToolCall) bool {
+	if a.serverApprovalFunc == nil && a.ApprovalFunc == nil {
+		return true // preserve the behavior of embedded callers without an approval handler
 	}
-	return false
+	// The callback may inspect the proposed arguments, but may not modify
+	// the input that was offered for approval.
+	tc.Input = bytes.Clone(tc.Input)
+	if a.serverApprovalFunc != nil {
+		return a.serverApprovalFunc(capID, serverID, tc)
+	}
+	return a.ApprovalFunc(capID, tc.Name, tc)
 }
 
-// filteredTools returns tools from the router, filtered by capability states
-// and the agent's read-only/read-write mode, plus any internal tools
-// registered on the agent.
-//
-// The MCP portion of the list is supplied by the connected servers and is
-// treated as untrusted: MCP tools whose names collide with an internal tool
-// are dropped, and when the MCP tools exceed the per-request budget
-// (MaxToolsPerRequest tools, MaxToolBytesPerRequest bytes) whole servers are
-// excluded from the request (see fitToolBudget) rather than failing the turn,
-// so no single server can deny service to every chat. ErrTooManyTools is
-// returned only when the operator-registered internal tools alone exceed the
-// budget.
-func (a *Agent) filteredTools() ([]llm.ToolDef, error) {
-	internal := a.appendInternalTools(nil)
-	internalBytes := 0
-	for _, t := range internal {
-		internalBytes += toolDefBytes(t)
+// MCPToolCatalog excludes names reserved by built-in and host tools, including
+// host tools that are unavailable in the current mode. Use the same catalog
+// for capability counts, the routing menu, and the agent's actual offers.
+func MCPToolCatalog(router mcpclient.ToolRouter, internal map[string]InternalTool) []mcpclient.ToolRoute {
+	return withoutReservedTools(mcpclient.SnapshotTools(router), internal)
+}
+
+func withoutReservedTools(routes []mcpclient.ToolRoute, internal map[string]InternalTool) []mcpclient.ToolRoute {
+	reserved := map[string]bool{
+		"load_tools": true, "get_interest": true, "save_interest": true, "delete_interest": true,
 	}
-	if len(internal) > MaxToolsPerRequest || internalBytes > MaxToolBytesPerRequest {
-		a.Logger.Error("internal tool budget exceeded",
-			"internal", len(internal), "max", MaxToolsPerRequest,
-			"internal_bytes", internalBytes, "max_bytes", MaxToolBytesPerRequest)
-		return nil, fmt.Errorf("%w: %d internal tools registered, max %d",
-			ErrTooManyTools, len(internal), MaxToolsPerRequest)
-	}
-	// Names of every registered internal tool, regardless of mode. Run
-	// dispatches these names to the internal handler, so an MCP tool sharing
-	// one must never be advertised: it would duplicate a name in the provider
-	// request (rejected by the providers) or, for a read-write-only internal
-	// tool in read-only mode, expose that handler under the MCP definition.
-	reserved := make(map[string]bool, 2*len(a.InternalTools))
-	for name, it := range a.InternalTools {
+	for name, it := range internal {
 		reserved[name] = true
 		reserved[it.Def.Name] = true
 	}
-
-	allTools := a.Router.Tools()
-	var mcpTools []llm.ToolDef
-	for _, t := range allTools {
-		if reserved[t.Name] {
-			a.Logger.Warn("MCP tool name collides with an internal tool, skipping",
-				"tool", t.Name)
-			continue
+	out := make([]mcpclient.ToolRoute, 0, len(routes))
+	for _, route := range routes {
+		if !reserved[route.Definition.Name] && !reserved[route.OriginalName] {
+			out = append(out, route)
 		}
+	}
+	return out
+}
+
+func (a *Agent) snapshotTools() []mcpclient.ToolRoute {
+	if a.toolCatalog != nil {
+		return withoutReservedTools(a.toolCatalog, a.InternalTools)
+	}
+	return MCPToolCatalog(a.Router, a.InternalTools)
+}
+
+func (a *Agent) eligibleTools(catalog []mcpclient.ToolRoute) []mcpclient.ToolRoute {
+	var out []mcpclient.ToolRoute
+	for _, route := range catalog {
+		t := route.Definition
 		if a.CapStates == nil || a.ToolServerMap == nil {
 			// No capability filter configured — pass MCP tools through as-is.
 			// Mode filtering only applies when capability filtering is active,
 			// which is how the chat handler always wires the agent in
 			// production.
-			mcpTools = append(mcpTools, t)
+			out = append(out, route)
 			continue
 		}
 		capID := a.ToolServerMap[t.Name]
@@ -1684,11 +1728,44 @@ func (a *Agent) filteredTools() ([]llm.ToolDef, error) {
 		if !allowWrites && !t.ReadOnlyHint {
 			continue
 		}
-		mcpTools = append(mcpTools, t)
+		out = append(out, route)
 	}
+	return out
+}
 
+type toolOffer struct {
+	route    mcpclient.ToolRoute
+	capID    string
+	internal *InternalTool
+}
+
+func (a *Agent) filteredTools() ([]llm.ToolDef, error) {
+	defs, _, err := a.toolOffers(a.eligibleTools(a.snapshotTools()))
+	return defs, err
+}
+
+// toolOffers builds the provider definitions and the dispatch allowlist from
+// the same filtered, budgeted routes.
+func (a *Agent) toolOffers(mcpTools []mcpclient.ToolRoute) ([]llm.ToolDef, map[string]toolOffer, error) {
+	offers := make(map[string]toolOffer)
+	var internal []llm.ToolDef
+	internalBytes := 0
+	for _, it := range a.InternalTools {
+		if it.ReadWriteOnly && a.Mode != "read-write" {
+			continue
+		}
+		internal = append(internal, it.Def)
+		internalBytes += toolDefBytes(it.Def)
+		offers[it.Def.Name] = toolOffer{internal: &it}
+	}
+	if len(internal) > MaxToolsPerRequest || internalBytes > MaxToolBytesPerRequest {
+		a.Logger.Error("internal tool budget exceeded",
+			"internal", len(internal), "max", MaxToolsPerRequest,
+			"internal_bytes", internalBytes, "max_bytes", MaxToolBytesPerRequest)
+		return nil, nil, fmt.Errorf("%w: %d internal tools registered, max %d",
+			ErrTooManyTools, len(internal), MaxToolsPerRequest)
+	}
 	budget := MaxToolsPerRequest - len(internal)
-
 	// In-band tool routing (S7a): further restrict the (already
 	// capability/mode-filtered) MCP tools to the active group set —
 	// always-on groups unioned with whatever the model has loaded this turn.
@@ -1698,15 +1775,16 @@ func (a *Agent) filteredTools() ([]llm.ToolDef, error) {
 	if a.ToolRoutingMode == ToolRoutingInBand && a.ToolServerMap != nil {
 		active := a.activeGroups()
 		activeTools := a.activeToolSet()
-		routed := make([]llm.ToolDef, 0, len(mcpTools))
-		for _, t := range mcpTools {
-			capID := a.ToolServerMap[t.Name]
+		routed := make([]mcpclient.ToolRoute, 0, len(mcpTools))
+		for _, route := range mcpTools {
+			name := route.Definition.Name
+			capID := a.ToolServerMap[name]
 			// A tool is included if its whole group is active (group-level
 			// S7a) or it was loaded individually (tool-level S8).
-			if !active[capID] && !activeTools[t.Name] {
+			if !active[capID] && !activeTools[name] {
 				continue
 			}
-			routed = append(routed, t)
+			routed = append(routed, route)
 		}
 		if a.MaxRoutedTools > 0 && a.MaxRoutedTools < budget {
 			budget = a.MaxRoutedTools
@@ -1715,7 +1793,14 @@ func (a *Agent) filteredTools() ([]llm.ToolDef, error) {
 	}
 
 	mcpTools = a.fitToolBudget(mcpTools, budget, MaxToolBytesPerRequest-internalBytes)
-	return append(mcpTools, internal...), nil
+	defs := make([]llm.ToolDef, 0, len(mcpTools)+len(internal))
+	for _, route := range mcpTools {
+		def := route.Definition
+		offers[def.Name] = toolOffer{route: route, capID: a.ToolServerMap[def.Name]}
+		def.Schema = bytes.Clone(def.Schema)
+		defs = append(defs, def)
+	}
+	return append(defs, internal...), offers, nil
 }
 
 // MaxToolBytesPerRequest bounds the combined name+description+schema size of
@@ -1738,32 +1823,31 @@ func toolDefBytes(t llm.ToolDef) int {
 // oversized list degrades only that server's availability for this request
 // instead of aborting the turn for every user, and a server cannot push a
 // larger server out merely by tipping the total over the budget.
-func (a *Agent) fitToolBudget(tools []llm.ToolDef, budget, byteBudget int) []llm.ToolDef {
+func (a *Agent) fitToolBudget(tools []mcpclient.ToolRoute, budget, byteBudget int) []mcpclient.ToolRoute {
 	type usage struct{ count, bytes int }
 	var total usage
 	for _, t := range tools {
 		total.count++
-		total.bytes += toolDefBytes(t)
+		total.bytes += toolDefBytes(t.Definition)
 	}
 	fits := func(u usage) bool { return u.count <= budget && u.bytes <= byteBudget }
 	if fits(total) {
 		return tools
 	}
-	toolServer := a.Router.ToolMap()
-	source := func(name string) string {
-		if srv, ok := toolServer[name]; ok {
-			return srv
+	source := func(route mcpclient.ToolRoute) string {
+		if route.ServerID != "" {
+			return route.ServerID
 		}
 		// Fall back to the capability ID for routers that do not report
 		// server ownership.
-		return a.ToolServerMap[name]
+		return a.ToolServerMap[route.Definition.Name]
 	}
 	perSource := make(map[string]usage)
 	for _, t := range tools {
-		u := perSource[source(t.Name)]
+		u := perSource[source(t)]
 		u.count++
-		u.bytes += toolDefBytes(t)
-		perSource[source(t.Name)] = u
+		u.bytes += toolDefBytes(t.Definition)
+		perSource[source(t)] = u
 	}
 	remaining := make([]string, 0, len(perSource))
 	for s := range perSource {
@@ -1799,9 +1883,9 @@ func (a *Agent) fitToolBudget(tools []llm.ToolDef, budget, byteBudget int) []llm
 		total.count -= perSource[s].count
 		total.bytes -= perSource[s].bytes
 	}
-	kept := make([]llm.ToolDef, 0, total.count)
+	kept := make([]mcpclient.ToolRoute, 0, total.count)
 	for _, t := range tools {
-		if !excluded[source(t.Name)] {
+		if !excluded[source(t)] {
 			kept = append(kept, t)
 		}
 	}
@@ -1950,6 +2034,9 @@ func (a *Agent) groupExistsLocked(id string) bool {
 // group (the set the model may load individually via load_tools tools:[…]).
 // Caller holds routingMu.
 func (a *Agent) toolExistsLocked(name string) bool {
+	if a.loadableTools != nil && !a.loadableTools[name] {
+		return false
+	}
 	for _, g := range a.groups {
 		for _, tn := range g.ToolNames {
 			if tn == name {
@@ -2075,16 +2162,4 @@ func (a *Agent) logRoutingStats() {
 		"skipped", stats.Skipped,
 		"compliant", stats.Compliant,
 	)
-}
-
-// appendInternalTools adds internal tool definitions to the tool list.
-// Read-write-only tools are excluded when the agent mode is not "read-write".
-func (a *Agent) appendInternalTools(tools []llm.ToolDef) []llm.ToolDef {
-	for _, it := range a.InternalTools {
-		if it.ReadWriteOnly && a.Mode != "read-write" {
-			continue
-		}
-		tools = append(tools, it.Def)
-	}
-	return tools
 }

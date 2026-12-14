@@ -13,7 +13,8 @@ text, interests, and any custom render tools via config (standalone) or
   OpenAI-compatible custom/proxy endpoint, all behind a single streaming `Provider`
   interface.
 - **MCP tool routing** — connect to multiple MCP servers (static list or dynamic
-  Docker discovery); each server maps 1:1 to a capability.
+  Docker discovery); tools with the same name on different servers remain
+  independently selectable.
 - **Capability gating** — per-capability `off` / `ask` / `allow` states; ask-mode
   tools pause for explicit user approval before executing.
 - **Read-only / read-write modes** — write-capable tools are filtered out in
@@ -139,6 +140,48 @@ containing exactly one valid Canvas open/update with a built-in form/button (or
 a host extension marked `interactive: true`). All terminal paths settle sibling
 tools first.
 
+### Binding a workflow to a specific MCP server
+
+Ordinary chat needs no config or client changes. `Router.Tools()` and
+`Router.ToolMap()` keep bare names for unambiguous tools. When servers both
+publish `create_volume`, each gets a stable provider-safe name such as
+`mcp__ontap__create_volume__<digest>`: the configured server name and the
+original tool name determine the ID, not the MCP server's display name.
+Use the advertised names in `load_tools` tool-level selections. Each routed
+tool counts once toward capability totals and budgets. The generated
+name format is reserved; a raw MCP name in that format is qualified as well.
+Built-in and host tool names take precedence in chat.
+
+A direct `CallTool` with an ambiguous bare name returns an error listing
+qualified IDs and contacts neither server. Embedded workflows that already
+know the target should bind by configured server ID and original tool name
+instead of searching the merged list or constructing provider IDs. For example:
+
+```go
+func provisionONTAP(ctx context.Context, router *mcpclient.Router,
+    ontapServerID string, buildArgs func(json.RawMessage) (json.RawMessage, error),
+) (string, error) {
+    route, ok := router.LookupTool(ontapServerID, "create_volume")
+    if !ok {
+        return "", fmt.Errorf("create_volume unavailable on %q", ontapServerID)
+    }
+    args, err := buildArgs(route.Definition.Schema)
+    if err != nil {
+        return "", err
+    }
+    return route.CallTool(ctx, llm.ToolCall{Input: args})
+}
+```
+
+`ontapServerID` is the configured `mcp_servers[].name` (or
+`mcpclient.ServerConfig.Name`), not the capability ID. Keep the route from
+schema lookup through invocation: if the target is replaced, the call fails
+and the workflow can refresh its schema and start again. Like direct
+`Router.CallTool`, this is a low-level API; the host applies its own
+authorization. Before enabling E-Series writes in a host deployment, bind the
+existing ONTAP provisioning paths explicitly and verify them with both write
+catalogs loaded. This change does not enable writes or change any defaults.
+
 ## Configuration
 
 See [config.example.yaml](config.example.yaml) for a complete, commented example.
@@ -171,12 +214,17 @@ Top-level config blocks:
 | POST | `/chat/stop` | Cancel an in-progress chat |
 | GET | `/health` | Health check |
 
-`POST /chat/message` returns `text/event-stream`. Event names include `message`
-(text / tool_call / tool_result / tool_error), `tool_approval_required`,
-`canvas_open`, `open_nav` (navigation-by-prompt; opt-in via the `open_nav_view`
-ExtraTool), `error`, and `done`. The request body accepts an optional
-`canvas_tabs` array of `CanvasTabSummary` (identity + optional `status` /
-`key_properties` / `digest`) so the assistant stays aware of on-screen content.
+`POST /chat/message` returns `text/event-stream`. Event names include `message`,
+`tool_call`, `tool_result` (including `tool_error` payloads),
+`tool_approval_required`, `canvas_open`, `open_nav` (opt-in via the
+`open_nav_view` ExtraTool), `error`, and `done`.
+Tool events retain the existing fields; when present, `tool_call_id` correlates
+the approval, execution and result, and `server_id` identifies the configured
+MCP server. Approval still uses the existing `approval_id` endpoint contract.
+
+The request body accepts an optional `canvas_tabs` array of `CanvasTabSummary`
+(identity + optional `status` / `key_properties` / `digest`) so the assistant
+stays aware of on-screen content.
 The body is capped at 1 MiB (`413` when exceeded) and `canvas_tabs` at 64
 entries, with per-field length limits and a 128 KiB budget for all canvas text
 in one request (`400` when exceeded) — far above what a real canvas holds,

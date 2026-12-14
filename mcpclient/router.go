@@ -10,8 +10,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -54,7 +56,7 @@ func (h *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 
 // ServerConfig describes how to connect to a single MCP server.
 type ServerConfig struct {
-	Name     string            `yaml:"name" json:"name"`         // e.g. "harvest-mcp", "ontap-mcp"
+	Name     string            `yaml:"name" json:"name"`         // configured server ID, e.g. "ontap-mcp"
 	Endpoint string            `yaml:"endpoint" json:"endpoint"` // e.g. "http://localhost:8082"
 	Headers  map[string]string `yaml:"headers" json:"headers"`   // extra HTTP headers (e.g. auth tokens)
 	// ReadOnlyTools is an allowlist of tool names that should be treated as
@@ -73,19 +75,23 @@ type ServerConfig struct {
 // each server, provides a merged tool list, and routes tool calls to the
 // correct server.
 type Router struct {
-	mu       sync.RWMutex
-	servers  map[string]*serverConn // keyed by ServerConfig.Name
-	toolMap  map[string]string      // tool name -> server name
-	toolDefs []llm.ToolDef          // cached merged list
-	logger   *slog.Logger
+	mu             sync.RWMutex
+	servers        map[string]*serverConn // keyed by ServerConfig.Name
+	nextGeneration uint64
+	targets        map[toolKey]toolTarget
+	toolNames      map[string]toolKey
+	owners         map[string][]toolKey
+	advertised     []advertisedTool
+	issuedIDs      map[string]toolKey // lifetime reservations; empty key = quarantined
+	logger         *slog.Logger
 }
 
 // serverConn holds a live MCP client session plus its tool cache.
 type serverConn struct {
-	cfg     ServerConfig
-	client  *mcp.Client
-	session *mcp.ClientSession
-	tools   []*mcp.Tool
+	cfg        ServerConfig
+	session    *mcp.ClientSession
+	tools      []*mcp.Tool
+	generation uint64
 }
 
 // NewRouter creates a Router. It does not connect immediately -- call Connect
@@ -95,9 +101,9 @@ func NewRouter(logger *slog.Logger) *Router {
 		logger = slog.Default()
 	}
 	return &Router{
-		servers: make(map[string]*serverConn),
-		toolMap: make(map[string]string),
-		logger:  logger,
+		servers:   make(map[string]*serverConn),
+		issuedIDs: make(map[string]toolKey),
+		logger:    logger,
 	}
 }
 
@@ -106,7 +112,12 @@ func NewRouter(logger *slog.Logger) *Router {
 func (r *Router) Connect(ctx context.Context, cfg ServerConfig) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.nextGeneration++
+	return r.connectLocked(ctx, cloneServerConfig(cfg), r.nextGeneration)
+}
 
+func (r *Router) connectLocked(ctx context.Context, cfg ServerConfig, generation uint64) error {
+	defer r.rebuildToolIndex()
 	// Close existing connection if any.
 	if existing, ok := r.servers[cfg.Name]; ok {
 		if existing.session != nil {
@@ -178,10 +189,10 @@ func (r *Router) Connect(ctx context.Context, cfg ServerConfig) error {
 	tools = sanitizeTools(r.logger, cfg.Name, tools)
 
 	r.servers[cfg.Name] = &serverConn{
-		cfg:     cfg,
-		client:  client,
-		session: session,
-		tools:   tools,
+		cfg:        cfg,
+		session:    session,
+		tools:      tools,
+		generation: generation,
 	}
 
 	r.logger.Info("mcp connected",
@@ -190,7 +201,6 @@ func (r *Router) Connect(ctx context.Context, cfg ServerConfig) error {
 		"tools", len(tools),
 	)
 
-	r.rebuildToolIndex()
 	return nil
 }
 
@@ -218,9 +228,12 @@ func (r *Router) Disconnect(name string) error {
 func (r *Router) Tools() []llm.ToolDef {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	// Return a copy to avoid races.
-	defs := make([]llm.ToolDef, len(r.toolDefs))
-	copy(defs, r.toolDefs)
+	defs := make([]llm.ToolDef, 0, len(r.advertised))
+	for _, offer := range r.advertised {
+		def := cloneToolDef(offer.target.def)
+		def.Name = offer.name
+		defs = append(defs, def)
+	}
 	return defs
 }
 
@@ -236,55 +249,79 @@ func (r *Router) Tools() []llm.ToolDef {
 // anything about the underlying transport.
 func (r *Router) CallTool(ctx context.Context, tc llm.ToolCall) (string, error) {
 	r.mu.RLock()
-	serverName, ok := r.toolMap[tc.Name]
+	key, ok := r.toolNames[tc.Name]
 	if !ok {
+		err := r.unknownToolError(tc.Name)
 		r.mu.RUnlock()
-		return "", fmt.Errorf("unknown tool: %q", tc.Name)
+		return "", err
 	}
-	sc := r.servers[serverName]
+	target := r.targets[key]
 	r.mu.RUnlock()
+	return r.callTarget(ctx, target, tc.Input)
+}
 
-	// Parse input arguments.
-	var args map[string]any
-	if len(tc.Input) > 0 {
-		if err := json.Unmarshal(tc.Input, &args); err != nil {
-			return "", fmt.Errorf("invalid tool input for %q: %w", tc.Name, err)
+func (r *Router) callTarget(ctx context.Context, target toolTarget, input json.RawMessage) (string, error) {
+	serverID, name := target.key.serverID, target.key.name
+	// Validate the argument object without converting numbers to float64.
+	var args map[string]json.RawMessage
+	if len(input) > 0 {
+		if err := json.Unmarshal(input, &args); err != nil {
+			return "", fmt.Errorf("invalid tool input for %q: %w", name, err)
 		}
 	}
-
-	params := &mcp.CallToolParams{Name: tc.Name, Arguments: args}
+	params := &mcp.CallToolParams{Name: name, Arguments: args}
+	r.mu.RLock()
+	sc, err := r.targetConnectionLocked(target)
+	r.mu.RUnlock()
+	if err != nil {
+		return "", err
+	}
 
 	result, err := sc.session.CallTool(ctx, params)
-	if err != nil && isStaleSessionErr(err) {
-		// The MCP server was restarted under us. Re-establish the session
-		// using the same ServerConfig and retry the call exactly once.
+	if ctx.Err() == nil && isStaleSessionErr(err) {
 		r.logger.Warn("mcp session stale, reconnecting and retrying",
-			"server", serverName, "tool", tc.Name, "error", err)
-		if rcErr := r.Connect(ctx, sc.cfg); rcErr != nil {
-			// Reconnect failed — surface the original stale-session error
-			// (it's more diagnostic than the reconnect error).
-			return "", fmt.Errorf("tool call %q failed and reconnect failed (%v): %w",
-				tc.Name, rcErr, err)
-		}
-		// Re-fetch sc — Connect replaced the underlying session.
-		r.mu.RLock()
-		sc = r.servers[serverName]
-		r.mu.RUnlock()
-		if sc == nil {
-			return "", fmt.Errorf("tool call %q failed: server %q vanished after reconnect: %w",
-				tc.Name, serverName, err)
+			"server", serverID, "tool", name, "error", err)
+		sc, retryErr := r.reconnectTarget(ctx, target, sc)
+		if retryErr != nil {
+			return "", fmt.Errorf("MCP tool %q on server %q failed; cannot retry (%v): %w",
+				name, serverID, retryErr, err)
 		}
 		result, err = sc.session.CallTool(ctx, params)
 	}
 	if err != nil {
-		return "", fmt.Errorf("tool call %q failed: %w", tc.Name, err)
+		return "", fmt.Errorf("MCP tool %q on server %q failed: %w", name, serverID, err)
 	}
 
 	if result.IsError {
-		return "", fmt.Errorf("tool %q returned error: %s", tc.Name, extractText(result))
+		return "", fmt.Errorf("MCP tool %q on server %q returned error: %s", name, serverID, extractText(result))
 	}
 
 	return extractText(result), nil
+}
+
+func (r *Router) targetConnectionLocked(target toolTarget) (*serverConn, error) {
+	current, ok := r.targets[target.key]
+	if !ok || current.generation != target.generation || !sameToolDef(current.def, target.def) {
+		return nil, fmt.Errorf("MCP tool %q on server %q changed or disappeared after it was offered; refresh the tool selection",
+			target.key.name, target.key.serverID)
+	}
+	return r.servers[target.key.serverID], nil
+}
+
+func (r *Router) reconnectTarget(ctx context.Context, target toolTarget, stale *serverConn) (*serverConn, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sc, err := r.targetConnectionLocked(target)
+	if err != nil {
+		return nil, err
+	}
+	// A concurrent retry may have refreshed this exact session already.
+	if sc == stale {
+		if err := r.connectLocked(ctx, sc.cfg, sc.generation); err != nil {
+			return nil, err
+		}
+	}
+	return r.targetConnectionLocked(target)
 }
 
 // isStaleSessionErr reports whether an error from the MCP transport indicates
@@ -356,9 +393,9 @@ func containsFold(s, substr string) bool {
 func (r *Router) ToolMap() map[string]string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	result := make(map[string]string, len(r.toolMap))
-	for k, v := range r.toolMap {
-		result[k] = v
+	result := make(map[string]string, len(r.advertised))
+	for _, offer := range r.advertised {
+		result[offer.name] = offer.target.key.serverID
 	}
 	return result
 }
@@ -405,7 +442,14 @@ func (r *Router) ServerConfigOf(name string) (ServerConfig, bool) {
 	if !ok {
 		return ServerConfig{}, false
 	}
-	return sc.cfg, true
+	return cloneServerConfig(sc.cfg), true
+}
+
+func cloneServerConfig(cfg ServerConfig) ServerConfig {
+	cfg.Headers = maps.Clone(cfg.Headers)
+	cfg.ReadOnlyTools = slices.Clone(cfg.ReadOnlyTools)
+	cfg.ForwardHeaders = slices.Clone(cfg.ForwardHeaders)
+	return cfg
 }
 
 // Close disconnects all MCP servers.
@@ -421,32 +465,8 @@ func (r *Router) Close() error {
 		}
 		delete(r.servers, name)
 	}
-	r.toolDefs = nil
-	r.toolMap = make(map[string]string)
+	r.rebuildToolIndex()
 	return firstErr
-}
-
-// rebuildToolIndex rebuilds the merged tool list and routing map.
-// Must be called with r.mu held.
-func (r *Router) rebuildToolIndex() {
-	r.toolMap = make(map[string]string)
-	r.toolDefs = nil
-
-	for name, sc := range r.servers {
-		allowSet := make(map[string]bool, len(sc.cfg.ReadOnlyTools))
-		for _, t := range sc.cfg.ReadOnlyTools {
-			allowSet[t] = true
-		}
-		for _, tool := range sc.tools {
-			if prev, exists := r.toolMap[tool.Name]; exists {
-				r.logger.Warn("duplicate MCP tool name, skipping",
-					"tool", tool.Name, "server", name, "kept", prev)
-				continue
-			}
-			r.toolMap[tool.Name] = name
-			r.toolDefs = append(r.toolDefs, r.convertTool(tool, name, allowSet))
-		}
-	}
 }
 
 // MaxToolsPerServer is the maximum number of tools accepted from a single MCP
@@ -641,7 +661,12 @@ func extractText(result *mcp.CallToolResult) string {
 // Servers that fail all attempts are logged but do not cause an error return —
 // the router gracefully handles missing servers at tool-call time.
 func (r *Router) ConnectAll(servers []ServerConfig, maxAttempts int, retryDelay time.Duration) {
+	configs := uniqueServerConfigs(r.logger, servers)
 	for _, srv := range servers {
+		if _, ok := configs[srv.Name]; !ok {
+			continue
+		}
+		delete(configs, srv.Name)
 		var connected bool
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

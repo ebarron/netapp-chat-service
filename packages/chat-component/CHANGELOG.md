@@ -4,6 +4,13 @@ All notable changes to `@edjbarron/netapp-chat-component` are documented in this
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-14
+
+### Compatibility
+- Rebuilt for chat-service v0.4.0 with no component source or API changes.
+  The backend can add `server_id` and `tool_call_id` to tool events without
+  changing the existing SSE fields used by the component.
+
 ## [0.6.1] - 2026-11-03
 
 ### Added

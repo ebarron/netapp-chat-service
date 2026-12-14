@@ -821,7 +821,7 @@ func TestCapabilityFilterOff(t *testing.T) {
 
 func TestCapabilityFilterAllow(t *testing.T) {
 	// When a capability is Allow, tools should be included and execute automatically.
-	tool := mcpclient.MockTool("metrics_query", "Query metrics")
+	tool := mcpclient.MockReadOnlyTool("metrics_query", "Query metrics")
 	router := mcpclient.NewMockRouter([]llm.ToolDef{tool})
 	router.SetResult("metrics_query", "cpu_usage: 42%")
 	router.SetServers([]string{"harvest-mcp"})
@@ -876,7 +876,7 @@ func TestCapabilityFilterAllow(t *testing.T) {
 
 func TestCapabilityAskModeApproved(t *testing.T) {
 	// When a capability is in Ask state and approval func returns true.
-	tool := mcpclient.MockTool("metrics_query", "Query metrics")
+	tool := mcpclient.MockReadOnlyTool("metrics_query", "Query metrics")
 	router := mcpclient.NewMockRouter([]llm.ToolDef{tool})
 	router.SetResult("metrics_query", "result data")
 	router.SetServers([]string{"harvest-mcp"})
@@ -935,7 +935,7 @@ func TestCapabilityAskModeApproved(t *testing.T) {
 
 func TestCapabilityAskModeDenied(t *testing.T) {
 	// When a capability is in Ask state and approval func returns false.
-	tool := mcpclient.MockTool("metrics_query", "Query metrics")
+	tool := mcpclient.MockReadOnlyTool("metrics_query", "Query metrics")
 	router := mcpclient.NewMockRouter([]llm.ToolDef{tool})
 	router.SetResult("metrics_query", "should not be called")
 	router.SetServers([]string{"harvest-mcp"})
@@ -1866,21 +1866,22 @@ func TestFitToolBudgetExcludesSmallestSufficientServer(t *testing.T) {
 	// A small server that tips the total over the budget must not push a
 	// larger server out: the smallest server whose exclusion suffices goes.
 	router := mcpclient.NewMockRouter(nil)
-	var tools []llm.ToolDef
+	var routes []mcpclient.ToolRoute
 	add := func(server string, n int) {
 		for i := 0; i < n; i++ {
 			name := fmt.Sprintf("%s_%d", server, i)
-			tools = append(tools, mcpclient.MockReadOnlyTool(name, "ro"))
-			router.SetToolServer(name, server)
+			routes = append(routes, mcpclient.ToolRoute{
+				Definition: mcpclient.MockReadOnlyTool(name, "ro"), ServerID: server,
+			})
 		}
 	}
 	add("legit", 120)
 	add("tipper", 8)
 	ag := New(nil, router)
-	kept := ag.fitToolBudget(tools, 127, MaxToolBytesPerRequest)
+	kept := ag.fitToolBudget(routes, 127, MaxToolBytesPerRequest)
 	per := map[string]int{}
-	for _, td := range kept {
-		per[router.ToolMap()[td.Name]]++
+	for _, route := range kept {
+		per[route.ServerID]++
 	}
 	if per["legit"] != 120 || per["tipper"] != 0 {
 		t.Errorf("kept per server = %v, want legit=120 tipper=0", per)
