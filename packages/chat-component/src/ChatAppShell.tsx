@@ -84,6 +84,8 @@ export interface ChatAppShellProps {
   subtitle?: string;
   /** Initial chat mode. */
   defaultMode?: ChatMode;
+  /** Optional per-user key for restoring the assistant transcript on reload. */
+  historyStorageKey?: string;
   /** Suggested prompts for the empty state. */
   suggestedPrompts?: string[];
   /** Bookmark prompts grouped by MCP. */
@@ -284,6 +286,7 @@ export function ChatAppShell({
   title,
   subtitle,
   defaultMode,
+  historyStorageKey,
   suggestedPrompts,
   bookmarkPrompts,
   pendingPrompt,
@@ -569,6 +572,7 @@ export function ChatAppShell({
       title={title}
       subtitle={subtitle}
       defaultMode={defaultMode}
+      historyStorageKey={historyStorageKey}
       suggestedPrompts={suggestedPrompts}
       bookmarkPrompts={bookmarkPrompts}
       pendingPrompt={pendingPrompt}

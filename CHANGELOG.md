@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.5.0
+
+### Added
+
+- Clients can opt in to `receipts-v1` for tool approvals. Confirmation events
+  can include the resolved action and target, and the server records the
+  user's decision separately from the tool's execution result.
+- Decision retries are idempotent. Negotiated clients can recover recent
+  receipts from `GET /chat/approval-receipts`; receipts are bounded and
+  session-local, not a durable audit log.
+- Go embedders can describe bound tool calls, attach an authenticated actor at
+  decision time, or use `RunChatWithApproval` with a custom transport.
+
+### Compatibility
+
+- Legacy approval requests and responses are unchanged. Existing capability
+  and read/write policies still decide when confirmation is required.
+
 ## v0.4.0
 
 ### Added

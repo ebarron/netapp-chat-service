@@ -76,13 +76,13 @@ func TestStateChangingEndpointsRejectNonJSON(t *testing.T) {
 	const sessionID, approvalID = "csrf-session", "csrf-approval"
 	srv, _ := limitsServer()
 	srv.deps.Sessions.GetOrCreate(sessionID)
-	approval := &PendingApproval{ID: approvalID, resultCh: make(chan bool, 1)}
-	pendingApprovals.Store(approvalID, approval)
-	defer pendingApprovals.Delete(approvalID)
+	approval := &pendingHTTPApproval{result: make(chan bool, 1)}
+	pendingApprovals.Store(srv.scope(approvalID), approval)
+	defer pendingApprovals.Delete(srv.scope(approvalID))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	activeContexts.Store(sessionID, cancel)
-	defer activeContexts.Delete(sessionID)
+	activeContexts.Store(srv.scope(sessionID), cancel)
+	defer activeContexts.Delete(srv.scope(sessionID))
 
 	for _, ct := range nonJSONContentTypes {
 		for _, rt := range []struct{ method, path string }{
@@ -109,10 +109,10 @@ func TestStateChangingEndpointsRejectNonJSON(t *testing.T) {
 	if srv.deps.Sessions.Get(sessionID) == nil {
 		t.Error("forged request deleted the session")
 	}
-	if _, ok := pendingApprovals.Load(approvalID); !ok || len(approval.resultCh) != 0 {
+	if _, ok := pendingApprovals.Load(srv.scope(approvalID)); !ok || len(approval.result) != 0 {
 		t.Error("forged request resolved the pending approval")
 	}
-	if _, ok := activeContexts.Load(sessionID); !ok || ctx.Err() != nil {
+	if _, ok := activeContexts.Load(srv.scope(sessionID)); !ok || ctx.Err() != nil {
 		t.Error("forged request stopped the active chat")
 	}
 }

@@ -70,3 +70,31 @@ func TestLegacyCustomRouterAndHistoricalCalls(t *testing.T) {
 		t.Fatalf("unexpected correlated history: %+v", results)
 	}
 }
+
+func TestServerAwareApprovalCompatibility(t *testing.T) {
+	router := &legacyCustomRouter{}
+	provider := &llm.MockProvider{Responses: llm.MockToolThenText("server-call", "lookup",
+		map[string]string{"name": "original"}, "done")}
+	var usedServerCallback bool
+	a := New(provider, router,
+		WithToolServerMap(map[string]string{"lookup": "legacy-cap"}),
+		WithCapabilityFilter(capability.CapabilityMap{"legacy-cap": capability.StateAsk}, "read-only"),
+		WithApprovalFunc(func(string, string, llm.ToolCall) bool {
+			t.Error("legacy callback ran instead of server-aware callback")
+			return false
+		}),
+		WithServerApprovalFunc(func(capID, serverID string, tc llm.ToolCall) bool {
+			usedServerCallback = true
+			if capID != "legacy-cap" || serverID != "legacy" || tc.Name != "lookup" || tc.ID != "server-call" ||
+				string(tc.Input) != `{"name":"original"}` {
+				t.Errorf("server-aware contract changed: %q, %q, %+v", capID, serverID, tc)
+			}
+			copy(tc.Input, `{}`)
+			return true
+		}),
+	)
+	collectEvents(t, a, []llm.Message{{Role: llm.RoleUser, Content: "test"}})
+	if !usedServerCallback || len(router.calls) != 1 || string(router.calls[0].Input) != `{"name":"original"}` {
+		t.Fatal("server-aware approval failed to preserve the bound call")
+	}
+}

@@ -59,7 +59,6 @@ type PendingApproval struct {
 	ToolName   string          `json:"tool"`
 	Params     json.RawMessage `json:"params"`
 	Desc       string          `json:"description"`
-	resultCh   chan bool
 }
 
 // ChatMessageRequest is the JSON body for POST /chat/message.
@@ -282,17 +281,30 @@ func requireJSON(w http.ResponseWriter, r *http.Request) bool {
 // ChatEmitter is called for each SSE event.
 type ChatEmitter func(event string, data any)
 
+// Control handlers can be mounted on separate Server instances sharing a
+// session manager. Keep their live state in the same scope as the sessions.
+type scopedID struct {
+	manager *session.Manager
+	id      string
+}
+
 var (
-	pendingApprovals sync.Map
 	activeContexts   sync.Map
+	pendingApprovals sync.Map
 )
+
+func (s *Server) scope(id string) scopedID {
+	return scopedID{manager: s.deps.Sessions, id: id}
+}
 
 // Server is the chat service HTTP server.
 type Server struct {
-	deps           *ChatDeps
-	mux            *http.ServeMux
-	logger         *slog.Logger
-	runChatOptions RunChatOptions
+	deps              *ChatDeps
+	mux               *http.ServeMux
+	logger            *slog.Logger
+	runChatOptions    RunChatOptions
+	approvalDescriber ApprovalDescriber
+	approvalActor     func(*http.Request) string
 }
 
 // Option configures additive HTTP server behavior.
@@ -328,6 +340,7 @@ func NewWithOptions(deps *ChatDeps, opts ...Option) *Server {
 	s.mux.HandleFunc("POST /chat/capabilities", s.PostChatCapabilities)
 	s.mux.HandleFunc("POST /chat/approve", s.PostChatApprove)
 	s.mux.HandleFunc("POST /chat/deny", s.PostChatDeny)
+	s.mux.HandleFunc("GET /chat/approval-receipts", s.GetChatApprovalReceipts)
 	s.mux.HandleFunc("POST /chat/stop", s.PostChatStop)
 	s.mux.HandleFunc("GET /health", s.GetHealth)
 
@@ -380,10 +393,11 @@ func (s *Server) PostChatMessage(w http.ResponseWriter, r *http.Request) {
 	// canvas_tabs is held as raw JSON through the decode so the element cap can
 	// be applied before the tab structs are allocated (see decodeCanvasTabs).
 	var body struct {
-		Message    string          `json:"message"`
-		Mode       string          `json:"mode,omitempty"`
-		SessionID  string          `json:"session_id,omitempty"`
-		CanvasTabs json.RawMessage `json:"canvas_tabs,omitempty"`
+		Message          string          `json:"message"`
+		Mode             string          `json:"mode,omitempty"`
+		SessionID        string          `json:"session_id,omitempty"`
+		CanvasTabs       json.RawMessage `json:"canvas_tabs,omitempty"`
+		ApprovalProtocol string          `json:"approval_protocol,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		if bodyTooLarge(err) {
@@ -465,47 +479,11 @@ func (s *Server) PostChatMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	defer sess.ReleaseTurn()
 
-	activeContexts.Store(sess.ID, cancel)
-	defer activeContexts.Delete(sess.ID)
+	activeContexts.Store(s.scope(sess.ID), cancel)
+	defer activeContexts.Delete(s.scope(sess.ID))
 
-	approvalFunc := func(capID, serverID string, tc llm.ToolCall) bool {
-		approvalID := randomID()
-		target := capID
-		if serverID != "" && serverID != capID {
-			target = fmt.Sprintf("%s (%s)", capID, serverID)
-		}
-		pa := &PendingApproval{
-			ID:         approvalID,
-			Capability: capID,
-			ServerID:   serverID,
-			ToolName:   tc.Name,
-			Params:     tc.Input,
-			Desc:       fmt.Sprintf("%s → %s", target, tc.Name),
-			resultCh:   make(chan bool, 1),
-		}
-		pendingApprovals.Store(approvalID, pa)
-
-		event := map[string]any{
-			"type":        "tool_approval_required",
-			"approval_id": approvalID,
-			"capability":  capID,
-			"tool":        tc.Name,
-			"params":      tc.Input,
-			"description": pa.Desc,
-		}
-		addToolCorrelation(event, serverID, tc.ID)
-		emit("tool_approval_required", event)
-
-		select {
-		case approved := <-pa.resultCh:
-			return approved
-		case <-ctx.Done():
-			pendingApprovals.Delete(approvalID)
-			return false
-		case <-time.After(5 * time.Minute):
-			pendingApprovals.Delete(approvalID)
-			return false
-		}
+	approvalFunc := func(sess *session.Session, ctx context.Context, call agent.ApprovalRequest) bool {
+		return s.waitForApproval(ctx, sess, call, emit, body.ApprovalProtocol == ApprovalReceiptProtocol)
 	}
 
 	runChatWithOptions(ctx, s.deps, req, emit, approvalFunc, s.runChatOptions, sess, true)
@@ -530,7 +508,7 @@ func (s *Server) DeleteChatSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"message": "session_id is required"})
 		return
 	}
-	if cancel, ok := activeContexts.LoadAndDelete(body.SessionID); ok {
+	if cancel, ok := activeContexts.LoadAndDelete(s.scope(body.SessionID)); ok {
 		cancel.(context.CancelFunc)()
 	}
 	if !s.deps.Sessions.DeleteContext(r.Context(), body.SessionID) {
@@ -810,64 +788,6 @@ func effectiveToolBudget(total int, perCap map[string]int, routingOn bool) int {
 	return max
 }
 
-// PostChatApprove approves a pending tool call.
-func (s *Server) PostChatApprove(w http.ResponseWriter, r *http.Request) {
-	if !requireJSON(w, r) {
-		return
-	}
-	limitBody(w, r, maxControlBodyBytes)
-
-	var body struct {
-		ApprovalID string `json:"approval_id"`
-	}
-	err := json.NewDecoder(r.Body).Decode(&body)
-	if bodyTooLarge(err) {
-		writeTooLarge(w, maxControlBodyBytes)
-		return
-	}
-	if err != nil || body.ApprovalID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"message": "approval_id is required"})
-		return
-	}
-
-	v, ok := pendingApprovals.LoadAndDelete(body.ApprovalID)
-	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]string{"message": "approval not found or expired"})
-		return
-	}
-	v.(*PendingApproval).resultCh <- true
-	writeJSON(w, http.StatusOK, map[string]string{"message": "approved"})
-}
-
-// PostChatDeny denies a pending tool call.
-func (s *Server) PostChatDeny(w http.ResponseWriter, r *http.Request) {
-	if !requireJSON(w, r) {
-		return
-	}
-	limitBody(w, r, maxControlBodyBytes)
-
-	var body struct {
-		ApprovalID string `json:"approval_id"`
-	}
-	err := json.NewDecoder(r.Body).Decode(&body)
-	if bodyTooLarge(err) {
-		writeTooLarge(w, maxControlBodyBytes)
-		return
-	}
-	if err != nil || body.ApprovalID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"message": "approval_id is required"})
-		return
-	}
-
-	v, ok := pendingApprovals.LoadAndDelete(body.ApprovalID)
-	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]string{"message": "approval not found or expired"})
-		return
-	}
-	v.(*PendingApproval).resultCh <- false
-	writeJSON(w, http.StatusOK, map[string]string{"message": "denied"})
-}
-
 // PostChatStop cancels an in-progress chat.
 func (s *Server) PostChatStop(w http.ResponseWriter, r *http.Request) {
 	if !requireJSON(w, r) {
@@ -883,7 +803,7 @@ func (s *Server) PostChatStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.SessionID != "" {
-		if cancel, ok := activeContexts.LoadAndDelete(body.SessionID); ok {
+		if cancel, ok := activeContexts.LoadAndDelete(s.scope(body.SessionID)); ok {
 			cancel.(context.CancelFunc)()
 		}
 	}
@@ -911,16 +831,16 @@ func RunChat(ctx context.Context, deps *ChatDeps, req ChatMessageRequest, emit C
 
 // RunChatWithOptions runs the agent loop with additive per-run options.
 func RunChatWithOptions(ctx context.Context, deps *ChatDeps, req ChatMessageRequest, emit ChatEmitter, approvalFunc func(capID, toolName string, tc llm.ToolCall) bool, runOpts RunChatOptions) {
-	var approve func(capID, serverID string, tc llm.ToolCall) bool
+	var approve func(*session.Session, context.Context, agent.ApprovalRequest) bool
 	if approvalFunc != nil {
-		approve = func(capID, _ string, tc llm.ToolCall) bool {
-			return approvalFunc(capID, tc.Name, tc)
+		approve = func(_ *session.Session, _ context.Context, call agent.ApprovalRequest) bool {
+			return approvalFunc(call.Capability, call.Call.Name, call.Call)
 		}
 	}
 	runChatWithOptions(ctx, deps, req, emit, approve, runOpts, nil, false)
 }
 
-func runChatWithOptions(ctx context.Context, deps *ChatDeps, req ChatMessageRequest, emit ChatEmitter, approvalFunc func(capID, serverID string, tc llm.ToolCall) bool, runOpts RunChatOptions, sess *session.Session, turnAcquired bool) {
+func runChatWithOptions(ctx context.Context, deps *ChatDeps, req ChatMessageRequest, emit ChatEmitter, approvalFunc func(*session.Session, context.Context, agent.ApprovalRequest) bool, runOpts RunChatOptions, sess *session.Session, turnAcquired bool) {
 	deps.Logger.Info("user prompt", "message", req.Message, "mode", req.Mode, "session", req.SessionID)
 
 	// The canvas caps apply wherever the request came from, not just from
@@ -1082,7 +1002,11 @@ func runChatWithOptions(ctx context.Context, deps *ChatDeps, req ChatMessageRequ
 		agent.WithToolCatalog(catalog),
 		agent.WithToolServerMap(toolServerMap),
 		agent.WithInternalTools(internalTools),
-		agent.WithServerApprovalFunc(approvalFunc),
+	}
+	if approvalFunc != nil {
+		opts = append(opts, agent.WithBoundApprovalFunc(func(ctx context.Context, call agent.ApprovalRequest) bool {
+			return approvalFunc(sess, ctx, call)
+		}))
 	}
 	if deps.ToolRoutingMode == agent.ToolRoutingInBand {
 		opts = append(opts, agent.WithToolRouting(
@@ -1146,7 +1070,6 @@ func runChatWithOptions(ctx context.Context, deps *ChatDeps, req ChatMessageRequ
 			emit("tool_result", params)
 
 		case agent.EventToolError:
-			slog.Warn("tool call failed", "tool", evt.ToolName, "error", evt.Error)
 			params := map[string]any{
 				"type":  "tool_error",
 				"tool":  evt.ToolName,

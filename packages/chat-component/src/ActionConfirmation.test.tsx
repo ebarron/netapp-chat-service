@@ -19,15 +19,14 @@ describe('ActionConfirmation', () => {
     render(
       <ActionConfirmation approval={null} onApprove={onApprove} onDeny={onDeny} />
     );
-    expect(screen.queryByText('Confirm Action')).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   it('renders dialog with approval details', () => {
     render(
       <ActionConfirmation approval={mockApproval} onApprove={onApprove} onDeny={onDeny} />
     );
-    expect(screen.getByText('Confirm Action')).toBeDefined();
-    expect(screen.getByText('harvest → metrics_query')).toBeDefined();
+    expect(screen.getByText('Review tool action')).toBeDefined();
     expect(screen.getByText('harvest')).toBeDefined();
     expect(screen.getByText('metrics_query')).toBeDefined();
   });
@@ -39,11 +38,11 @@ describe('ActionConfirmation', () => {
     expect(screen.getByText(/"query": "volume_capacity"/)).toBeDefined();
   });
 
-  it('calls onApprove when Confirm is clicked', () => {
+  it('calls onApprove when Approve action is clicked', () => {
     render(
       <ActionConfirmation approval={mockApproval} onApprove={onApprove} onDeny={onDeny} />
     );
-    fireEvent.click(screen.getByText('Confirm'));
+    fireEvent.click(screen.getByRole('button', { name: 'Approve action' }));
     expect(onApprove).toHaveBeenCalledOnce();
   });
 
@@ -55,11 +54,26 @@ describe('ActionConfirmation', () => {
     expect(onDeny).toHaveBeenCalledOnce();
   });
 
-  it('shows Confirm and Cancel buttons', () => {
+  it('shows known operation and target, with an explicit verb', () => {
     render(
-      <ActionConfirmation approval={mockApproval} onApprove={onApprove} onDeny={onDeny} />
+      <ActionConfirmation approval={{
+        ...mockApproval, serverId: 'eseries', originalTool: 'modify_volume',
+        details: { action: 'Delete volume', target: 'fixture-volume-1 on fixture-array-1', destructive_hint: true },
+      }} onApprove={onApprove} onDeny={onDeny} />
     );
-    expect(screen.getByText('Confirm')).toBeDefined();
-    expect(screen.getByText('Cancel')).toBeDefined();
+    expect(screen.getByRole('dialog', { name: 'Delete volume fixture-volume-1 on fixture-array-1' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Delete volume' })).toBeVisible();
+    expect(screen.getByText('eseries')).toBeVisible();
+  });
+
+  it('does not present a hint as a known operation or a failed attempt as success', () => {
+    render(
+      <ActionConfirmation approval={{ ...mockApproval, details: { destructive_hint: true } }}
+        onApprove={onApprove} onDeny={onDeny} error="Could not confirm your decision." />
+    );
+    expect(screen.getByRole('dialog', { name: 'Review potentially destructive action' })).toBeVisible();
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not confirm your decision.');
+    expect(screen.getByRole('button', { name: 'Approve action' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled();
   });
 });

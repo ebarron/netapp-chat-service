@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useChatAPI } from './ChatAPIContext';
 import {
+  APPROVAL_PROTOCOL, APPROVAL_REQUEST_TIMEOUT_MS, mergeApprovalReceipt,
+  parseApprovalDetails, parseApprovalReceipt, readChatHistory, storeChatHistory,
+  type ApprovalDetails, type ApprovalReceipt,
+} from './approval';
+import {
   normalizeCanvasContent,
   type PayloadValidationIssue,
 } from './charts/chartTypes';
@@ -14,7 +19,12 @@ export interface ChatMessage {
   toolStatus?: 'executing' | 'completed' | 'failed';
   toolParams?: unknown;
   toolResult?: string;
+  toolCallId?: string;
+  toolServerId?: string;
+  toolTurnId?: string;
   capability?: string;
+  /** Confirmed consent or denial, independent of any tool result. */
+  approvalReceipt?: ApprovalReceipt;
   /** Local-only deterministic form handoff; never sent to model history. */
   canvasTabId?: string;
   handoffKind?: CanvasHandoffKind;
@@ -63,6 +73,13 @@ export interface PendingApproval {
   tool: string;
   params?: unknown;
   description: string;
+  serverId?: string;
+  toolCallId?: string;
+  sessionId?: string;
+  originalTool?: string;
+  details?: ApprovalDetails;
+  ended?: boolean;
+  turnId?: string;
 }
 
 /** Chat mode: read-only or read-write. */
@@ -169,6 +186,12 @@ interface SSEData {
   session_id?: string;
   capability?: string;
   approval_id?: string;
+  approval_protocol?: string;
+  server_id?: string;
+  tool_call_id?: string;
+  original_tool?: string;
+  details?: unknown;
+  receipt?: unknown;
   description?: string;
   destination?: string;
 }
@@ -189,7 +212,8 @@ function reportMalformedSSEFrame(): void {
 }
 
 let msgCounter = 0;
-const nextId = () => `msg-${++msgCounter}`;
+const messagePrefix = Math.random().toString(36).slice(2);
+const nextId = () => `msg-${messagePrefix}-${++msgCounter}`;
 
 /** Auto-disable timer duration in ms (10 minutes). */
 const MODE_TIMEOUT_MS = 10 * 60 * 1000;
@@ -207,6 +231,12 @@ export interface UseChatPanelOptions {
    * existing ModeToggle UI; this only sets the initial value.
    */
   defaultMode?: ChatMode;
+  /**
+   * Opt in to restoring this conversation from sessionStorage on reload.
+   * Use a stable key scoped to the signed-in user and API, and remount on
+   * identity changes. Pending approvals and tool traces are not restored.
+   */
+  historyStorageKey?: string;
   /**
    * Called when a canvas tab is opened/updated or closed. Lets the host
    * react to a specific canvas (e.g. refresh a related page when a matching
@@ -295,9 +325,16 @@ function isSafeHandoffText(value: string, maxLength: number): boolean {
 
 export function useChatPanel(options?: UseChatPanelOptions) {
   const api = useChatAPI();
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [storageKey] = useState(() => options?.historyStorageKey &&
+    `chat-component-history:${api.baseURL}:${options.historyStorageKey}`);
+  const [restored] = useState(() => readChatHistory(storageKey));
+  const [messages, setMessages] = useState<ChatMessage[]>(restored.messages);
   const [streaming, setStreaming] = useState(false);
-  const [sessionId, setSessionId] = useState<string | undefined>();
+  const [sessionId, setSessionId] = useState(restored.sessionId);
+  const sessionRef = useRef(restored.sessionId);
+  const [receiptsSupported, setReceiptsSupported] = useState(restored.receiptsSupported === true);
+  const receiptsSupportedRef = useRef(receiptsSupported);
+  const conversationRef = useRef(0);
   const [configured, setConfigured] = useState<boolean>(false);
   const abortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
@@ -326,6 +363,53 @@ export function useChatPanel(options?: UseChatPanelOptions) {
   // Phase 2: Pending approval queue (multiple ask-mode tools can arrive in parallel).
   const [approvalQueue, setApprovalQueue] = useState<PendingApproval[]>([]);
   const pendingApproval = approvalQueue[0] ?? null;
+  const approvalAttempt = useRef<{ id: string; abort: AbortController } | null>(null);
+  const approvalTurns = useRef(new Map<string, string>());
+  const [approvalSubmission, setApprovalSubmission] = useState<{
+    id: string;
+    busy: boolean;
+    error?: string;
+  } | null>(null);
+
+  const closeApproval = useCallback((id: string) => {
+    approvalTurns.current.delete(id);
+    if (approvalAttempt.current?.id === id) {
+      const { abort } = approvalAttempt.current;
+      approvalAttempt.current = null;
+      abort.abort();
+    }
+    setApprovalQueue((queue) => queue.some((item) => item.approvalId === id)
+      ? queue.filter((item) => item.approvalId !== id) : queue);
+    setApprovalSubmission((current) => current?.id === id ? null : current);
+  }, []);
+
+  const acceptReceipt = useCallback((receipt: ApprovalReceipt) => {
+    const turnId = approvalTurns.current.get(receipt.approval_id);
+    setMessages((prev) => mergeApprovalReceipt(prev, receipt, turnId));
+    closeApproval(receipt.approval_id);
+  }, [closeApproval]);
+
+  const recoverReceipts = useCallback(async (id: string) => {
+    const generation = conversationRef.current;
+    try {
+      const data = await api.get(`/chat/approval-receipts?session_id=${encodeURIComponent(id)}`);
+      if (!mountedRef.current || generation !== conversationRef.current ||
+        sessionRef.current !== id || data?.approval_protocol !== APPROVAL_PROTOCOL ||
+        !Array.isArray(data.receipts)) return;
+      for (const raw of data.receipts) {
+        const receipt = parseApprovalReceipt(raw, id);
+        if (receipt) acceptReceipt(receipt);
+      }
+    } catch { /* Optional recovery route; never infer a decision from failure. */ }
+  }, [api, acceptReceipt]);
+
+  useEffect(() => {
+    if (restored.sessionId && restored.receiptsSupported) void recoverReceipts(restored.sessionId);
+  }, [restored, recoverReceipts]);
+
+  useEffect(() => {
+    if (storageKey) storeChatHistory(storageKey, { sessionId, receiptsSupported, messages });
+  }, [storageKey, sessionId, receiptsSupported, messages]);
 
   // Canvas tabs state.
   const [canvasTabs, setCanvasTabs] = useState<CanvasTab[]>([]);
@@ -355,6 +439,8 @@ export function useChatPanel(options?: UseChatPanelOptions) {
       interactiveActiveRef.current = false;
       queuedInteractiveRef.current = null;
       abortRef.current?.abort();
+      approvalAttempt.current?.abort.abort();
+      approvalAttempt.current = null;
     };
   }, []);
 
@@ -505,29 +591,86 @@ export function useChatPanel(options?: UseChatPanelOptions) {
     }
   }, [capabilities, mode]);
 
-  /** Approve a pending tool call. */
-  const approveAction = useCallback(async () => {
-    if (!pendingApproval) return;
-    try {
-      await api.post('/chat/approve', { approval_id: pendingApproval.approvalId });
-    } catch {
-      // best-effort
-    } finally {
-      setApprovalQueue((q) => q.slice(1));
+  const submitDecision = useCallback(async (decision: ApprovalReceipt['decision']) => {
+    const approval = pendingApproval;
+    if (!approval || approvalAttempt.current) return;
+    const id = approval.approvalId;
+    if (approval.ended) {
+      if (decision === 'denied') closeApproval(id);
+      return;
     }
-  }, [pendingApproval]);
 
-  /** Deny a pending tool call. */
-  const denyAction = useCallback(async () => {
-    if (!pendingApproval) return;
+    const abort = new AbortController();
+    const attempt = { id, abort };
+    approvalAttempt.current = attempt;
+    setApprovalSubmission({ id, busy: true });
+    const body = approval.sessionId ? {
+      approval_id: id,
+      approval_protocol: APPROVAL_PROTOCOL,
+      session_id: approval.sessionId,
+      tool_call_id: approval.toolCallId,
+    } : { approval_id: id };
+    const matchingReceipt = (value: unknown) => {
+      if (!approval.sessionId) return;
+      const receipt = parseApprovalReceipt(value, approval.sessionId);
+      if (receipt?.approval_id === id && receipt.tool_call_id === approval.toolCallId &&
+        receipt.server_id === approval.serverId) return receipt;
+    };
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      abort.abort();
+    }, APPROVAL_REQUEST_TIMEOUT_MS);
     try {
-      await api.post('/chat/deny', { approval_id: pendingApproval.approvalId });
-    } catch {
-      // best-effort
+      // Some existing host transports ignore AbortSignal. Still bound the
+      // time spent waiting and ignore late completions of an abandoned POST.
+      const interrupted = new Promise<never>((_, reject) => {
+        abort.signal.addEventListener('abort', () => reject(new Error('Decision request interrupted')), { once: true });
+      });
+      const data = await Promise.race([
+        api.post(decision === 'approved' ? '/chat/approve' : '/chat/deny', body, abort.signal),
+        interrupted,
+      ]);
+      if (approvalAttempt.current !== attempt) return;
+      if (approval.sessionId) {
+        const receipt = matchingReceipt(data?.receipt);
+        if (!receipt) throw new Error('Unconfirmed decision');
+        acceptReceipt(receipt);
+      } else {
+        if (data?.message !== decision) throw new Error('Unconfirmed decision');
+        // The released endpoint confirms this submission but cannot issue
+        // a structured receipt. Do not manufacture one.
+        closeApproval(id);
+      }
+    } catch (error) {
+      if (approvalAttempt.current !== attempt) return;
+      // The default ChatAPI passes a non-2xx response body in Error.message.
+      // A 409 can carry the authoritative *opposite* decision. Hosts with a
+      // different error shape can still reconcile through the lookup route.
+      if (approval.sessionId && error instanceof Error) {
+        try {
+          const receipt = matchingReceipt(JSON.parse(error.message)?.receipt);
+          if (receipt && receipt.decision !== decision) {
+            acceptReceipt(receipt);
+            return;
+          }
+        } catch { /* No authoritative receipt in the failure response. */ }
+      }
+      setApprovalSubmission({
+        id, busy: false,
+        error: timedOut
+          ? 'The decision request timed out. No decision has been confirmed here. Retry or cancel.'
+          : 'Could not confirm your decision. Retry or cancel.',
+      });
+      if (approval.sessionId) void recoverReceipts(approval.sessionId);
     } finally {
-      setApprovalQueue((q) => q.slice(1));
+      clearTimeout(timer);
+      if (approvalAttempt.current === attempt) approvalAttempt.current = null;
     }
-  }, [pendingApproval]);
+  }, [api, pendingApproval, acceptReceipt, closeApproval, recoverReceipts]);
+
+  const approveAction = useCallback(() => submitDecision('approved'), [submitDecision]);
+  const denyAction = useCallback(() => submitDecision('denied'), [submitDecision]);
 
   /** Add a canvas tab or focus an existing one (deduplication by tabId). */
   const addOrFocusCanvasTab = useCallback((tab: CanvasTab) => {
@@ -633,6 +776,7 @@ export function useChatPanel(options?: UseChatPanelOptions) {
       const requestEpoch = requestEpochRef.current;
       let allowQueuedHandoff = true;
       let sawDone = false;
+      const unconfirmed = new Set<string>();
       const isCurrentRequest = () => (
         mountedRef.current && requestEpoch === requestEpochRef.current
       );
@@ -708,6 +852,7 @@ export function useChatPanel(options?: UseChatPanelOptions) {
           message: text,
           session_id: sessionId,
           mode,
+          approval_protocol: APPROVAL_PROTOCOL,
           canvas_tabs: canvasTabSummaries.length > 0 ? canvasTabSummaries : undefined,
         }, controller.signal);
 
@@ -773,6 +918,13 @@ export function useChatPanel(options?: UseChatPanelOptions) {
               if (eventType === 'done') {
                 sawDone = true;
               }
+              if (parsed.approval_protocol === APPROVAL_PROTOCOL) {
+                if (eventType === 'tool_approval_required' && parsed.approval_id) unconfirmed.add(parsed.approval_id);
+                if (eventType === 'approval_decision' && sessionRef.current) {
+                  const receipt = parseApprovalReceipt(parsed.receipt, sessionRef.current);
+                  if (receipt) unconfirmed.delete(receipt.approval_id);
+                }
+              }
               handleSSEEvent(eventType, parsed, assistantId);
             } catch {
               reportMalformedSSEFrame();
@@ -810,13 +962,16 @@ export function useChatPanel(options?: UseChatPanelOptions) {
           queueHandoffAllowedRef.current = allowQueuedHandoff;
           requestActiveRef.current = false;
           setStreaming(false);
+          setApprovalQueue((q) => q.map((approval) => approval.turnId === assistantId
+            ? { ...approval, ended: true } : approval));
+          if (unconfirmed.size && sessionRef.current) void recoverReceipts(sessionRef.current);
           if (abortRef.current === controller) {
             abortRef.current = null;
           }
         }
       }
     },
-    [sessionId, streaming, mode, setMode, canvasTabs, api]
+    [sessionId, streaming, mode, setMode, canvasTabs, api, recoverReceipts]
   );
 
   const sendMessage = useCallback(
@@ -936,30 +1091,62 @@ export function useChatPanel(options?: UseChatPanelOptions) {
               toolStatus: 'executing' as const,
               toolParams: data.params,
               capability: data.capability,
+              toolServerId: data.server_id,
+              toolCallId: data.tool_call_id,
+              toolTurnId: assistantId,
             },
           ]);
           break;
 
-        case 'tool_approval_required':
-          // Phase 2: Enqueue approval (multiple ask-mode tools may arrive in parallel).
-          setApprovalQueue((q) => [
-            ...q,
-            {
-              approvalId: data.approval_id || '',
-              capability: data.capability || '',
-              tool: data.tool || '',
-              params: data.params,
-              description: data.description || '',
-            },
-          ]);
+        case 'tool_approval_required': {
+          if (typeof data.approval_id !== 'string' || !data.approval_id) break;
+          const rich = data.approval_protocol === APPROVAL_PROTOCOL &&
+            typeof data.session_id === 'string' && data.session_id !== '' &&
+            typeof data.tool_call_id === 'string' &&
+            (!sessionRef.current || sessionRef.current === data.session_id);
+          // A malformed negotiated prompt must not be submitted as a legacy
+          // approval without the session/call binding.
+          if (data.approval_protocol === APPROVAL_PROTOCOL && !rich) {
+            reportMalformedSSEFrame();
+            break;
+          }
+          if (rich) {
+            sessionRef.current = data.session_id;
+            setSessionId(data.session_id);
+            receiptsSupportedRef.current = true;
+            setReceiptsSupported(true);
+            approvalTurns.current.set(data.approval_id, assistantId);
+          }
+          const approval: PendingApproval = {
+            approvalId: data.approval_id, capability: data.capability || '', tool: data.tool || '',
+            params: data.params, description: data.description || '', serverId: data.server_id,
+            toolCallId: data.tool_call_id, sessionId: rich ? data.session_id : undefined,
+            originalTool: rich ? data.original_tool : undefined,
+            details: rich ? parseApprovalDetails(data.details) : undefined, turnId: assistantId,
+          };
+          setApprovalQueue((q) => q.some((entry) => entry.approvalId === approval.approvalId) ? q : [...q, approval]);
           break;
+        }
+
+        case 'approval_decision': {
+          if (data.approval_protocol !== APPROVAL_PROTOCOL ||
+            !receiptsSupportedRef.current || !sessionRef.current) break;
+          const receipt = parseApprovalReceipt(data.receipt, sessionRef.current);
+          if (receipt) acceptReceipt(receipt);
+          break;
+        }
 
         case 'tool_result':
-          // Update the most recent tool message with this tool name.
+          // Use the bound server/call tuple where available. Only older
+          // transports without a call ID use the name fallback.
           setMessages((prev) => {
             const msgs = [...prev];
             for (let i = msgs.length - 1; i >= 0; i--) {
-              if (msgs[i].role === 'tool' && msgs[i].toolName === data.tool) {
+              const msg = msgs[i];
+              if (msg.role !== 'tool' || msg.toolTurnId !== assistantId ||
+                msg.toolStatus !== 'executing' || msg.toolServerId !== data.server_id) continue;
+              if (data.tool_call_id ? msg.toolCallId === data.tool_call_id :
+                !msg.toolCallId && msg.toolName === data.tool) {
                 msgs[i] = {
                   ...msgs[i],
                   toolStatus: data.type === 'tool_error' ? 'failed' : 'completed',
@@ -1003,6 +1190,7 @@ export function useChatPanel(options?: UseChatPanelOptions) {
 
         case 'done':
           if (data.session_id) {
+            sessionRef.current = data.session_id;
             setSessionId(data.session_id);
           }
           // Terminal Canvas turns intentionally have no assistant narration.
@@ -1011,8 +1199,6 @@ export function useChatPanel(options?: UseChatPanelOptions) {
           setMessages((prev) => prev.filter(
             (message) => message.id !== assistantId || message.content !== '',
           ));
-          // Clear any stale approvals from the finished stream.
-          setApprovalQueue([]);
           break;
 
         case 'canvas_open': {
@@ -1105,7 +1291,7 @@ export function useChatPanel(options?: UseChatPanelOptions) {
         }
       }
     },
-    []
+    [acceptReceipt]
   );
 
   const cancelCurrentRequest = useCallback(() => {
@@ -1118,17 +1304,21 @@ export function useChatPanel(options?: UseChatPanelOptions) {
     const controller = abortRef.current;
     abortRef.current = null;
     controller?.abort();
+    approvalAttempt.current?.abort.abort();
+    approvalAttempt.current = null;
+    approvalTurns.current.clear();
+    setApprovalSubmission(null);
     setStreaming(false);
     setInteractiveSubmissionState('idle');
     setApprovalQueue([]);
     setMessages((prev) => prev.filter(
-      (message) => message.role !== 'assistant' || message.content !== '',
+      (message) => message.role !== 'assistant' || message.content !== '' || message.approvalReceipt,
     ));
   }, []);
 
   /** Stop the current stream. */
   const stop = useCallback(async () => {
-    const stoppedSessionId = sessionId;
+    const stoppedSessionId = sessionRef.current;
     cancelCurrentRequest();
     // Also notify the backend.
     if (stoppedSessionId) {
@@ -1137,17 +1327,22 @@ export function useChatPanel(options?: UseChatPanelOptions) {
       } catch {
         // best-effort
       }
+      if (receiptsSupportedRef.current) void recoverReceipts(stoppedSessionId);
     }
-  }, [cancelCurrentRequest, sessionId]);
+  }, [api, cancelCurrentRequest, recoverReceipts]);
 
   /** Clear conversation. */
   const clear = useCallback(async () => {
-    const clearedSessionId = sessionId;
+    const clearedSessionId = sessionRef.current;
+    conversationRef.current += 1;
     cancelCurrentRequest();
     // Clear local state before awaiting the network so a stale stream or a
     // slow delete response cannot restore or erase a newer conversation.
     setMessages([]);
+    sessionRef.current = undefined;
     setSessionId(undefined);
+    receiptsSupportedRef.current = false;
+    setReceiptsSupported(false);
     if (clearedSessionId) {
       try {
         await api.delete('/chat/session', { session_id: clearedSessionId });
@@ -1155,7 +1350,7 @@ export function useChatPanel(options?: UseChatPanelOptions) {
         // Best-effort clear.
       }
     }
-  }, [cancelCurrentRequest, sessionId]);
+  }, [api, cancelCurrentRequest]);
 
   // Show/hide tool traces — persisted in localStorage.
   const TRACES_KEY = 'chat-component-show-traces';
@@ -1183,6 +1378,8 @@ export function useChatPanel(options?: UseChatPanelOptions) {
     fetchCapabilities,
     updateCapability,
     pendingApproval,
+    approvalSubmitting: approvalSubmission?.id === pendingApproval?.approvalId && approvalSubmission?.busy === true,
+    approvalError: approvalSubmission?.id === pendingApproval?.approvalId ? approvalSubmission?.error : undefined,
     approveAction,
     denyAction,
     sendMessage,

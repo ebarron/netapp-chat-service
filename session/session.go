@@ -29,6 +29,7 @@ type Session struct {
 	turnActive  bool
 	turnWait    chan struct{}
 	turnClosed  bool
+	receipts    []ApprovalReceipt // guarded by turnMu; separate from model history
 }
 
 // AcquireTurn waits until no other turn is running for this session. It

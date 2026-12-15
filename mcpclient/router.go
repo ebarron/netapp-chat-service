@@ -280,7 +280,7 @@ func (r *Router) callTarget(ctx context.Context, target toolTarget, input json.R
 	result, err := sc.session.CallTool(ctx, params)
 	if ctx.Err() == nil && isStaleSessionErr(err) {
 		r.logger.Warn("mcp session stale, reconnecting and retrying",
-			"server", serverID, "tool", name, "error", err)
+			"server", serverID, "tool", name)
 		sc, retryErr := r.reconnectTarget(ctx, target, sc)
 		if retryErr != nil {
 			return "", fmt.Errorf("MCP tool %q on server %q failed; cannot retry (%v): %w",

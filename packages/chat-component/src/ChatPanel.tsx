@@ -92,6 +92,8 @@ interface ChatPanelProps {
    * sets the initial value.
    */
   defaultMode?: ChatMode;
+  /** Optional per-user key for restoring this panel's transcript on reload. */
+  historyStorageKey?: string;
   /**
    * A prompt to auto-send once. When this value changes to a non-empty
    * string while the panel is `opened` and not streaming, the panel sends
@@ -251,6 +253,7 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(function Ch
   bookmarkPrompts,
   fullPage = false,
   defaultMode,
+  historyStorageKey,
   pendingPrompt,
   onPromptConsumed,
   onBusyChange,
@@ -291,6 +294,8 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(function Ch
     fetchCapabilities,
     updateCapability,
     pendingApproval,
+    approvalSubmitting,
+    approvalError,
     approveAction,
     denyAction,
     sendMessage,
@@ -310,6 +315,7 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(function Ch
     setCanvasTabSummary,
   } = useChatPanel({
     defaultMode,
+    historyStorageKey,
     onCanvasEvent,
     onOpenNav,
     queueInteractiveSubmissions,
@@ -966,7 +972,7 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(function Ch
             // streaming. Tool messages may be appended after it, so
             // checking idx === messages.length - 1 doesn't work.
             const lastAssistantIdx = streaming
-              ? messages.findLastIndex((m: ChatMessage) => m.role === 'assistant')
+              ? messages.findLastIndex((m: ChatMessage) => m.role === 'assistant' && !m.approvalReceipt)
               : -1;
             const visible = showTraces
               ? messages
@@ -1112,9 +1118,13 @@ export const ChatPanel = forwardRef<ChatPanelHandle, ChatPanelProps>(function Ch
 
       {/* Action confirmation dialog */}
       <ActionConfirmation
+        key={pendingApproval?.approvalId}
         approval={pendingApproval}
         onApprove={approveAction}
         onDeny={denyAction}
+        submitting={approvalSubmitting}
+        error={approvalError}
+        onStop={stop}
       />
     </>
   );
@@ -1200,6 +1210,26 @@ function MessageBubble({
 }: MessageBubbleProps) {
   if (message.role === 'tool') {
     return <ToolStatusCard message={message} />;
+  }
+
+  if (message.approvalReceipt) {
+    const r = message.approvalReceipt;
+    const action = [r.details?.action, r.details?.target].filter(Boolean).join(' ') || r.tool;
+    return (
+      <div className={classes.handoffMessage} role="status" aria-live="polite" aria-atomic="true">
+        <Text size="sm" fw={600}>{r.decision === 'approved' ? 'Approval recorded' : 'Denial recorded'}: {action}</Text>
+        <Text size="xs">
+          Decision only · <time dateTime={r.decided_at}>{new Date(r.decided_at).toLocaleString()}</time>
+          {r.actor ? ` · ${r.actor}` : ''}
+          {r.server_id ? ` · Server: ${r.server_id}` : ''}
+        </Text>
+        <details>
+          <summary>Decision details</summary>
+          <Text size="xs">Approval ID: {r.approval_id}</Text>
+          {r.tool_call_id && <Text size="xs">Tool call ID: {r.tool_call_id}</Text>}
+        </details>
+      </div>
+    );
   }
 
   if (message.role === 'user') {

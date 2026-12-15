@@ -211,6 +211,7 @@ Top-level config blocks:
 | POST | `/chat/capabilities` | Update capability states |
 | POST | `/chat/approve` | Approve a pending ask-mode tool call |
 | POST | `/chat/deny` | Deny a pending ask-mode tool call |
+| GET | `/chat/approval-receipts` | Recover negotiated decisions for an existing session |
 | POST | `/chat/stop` | Cancel an in-progress chat |
 | GET | `/health` | Health check |
 
@@ -220,7 +221,11 @@ Top-level config blocks:
 `open_nav_view` ExtraTool), `error`, and `done`.
 Tool events retain the existing fields; when present, `tool_call_id` correlates
 the approval, execution and result, and `server_id` identifies the configured
-MCP server. Approval still uses the existing `approval_id` endpoint contract.
+MCP server. Existing clients retain the `approval_id` endpoint contract.
+Clients opting in to `receipts-v1` receive structured confirmation metadata
+and an `approval_decision` event distinct from the tool result. See
+[Tool confirmation and decision receipts](docs/approval-receipts.md) for the
+wire contract, compatibility matrix, and optional Go integration.
 
 The request body accepts an optional `canvas_tabs` array of `CanvasTabSummary`
 (identity + optional `status` / `key_properties` / `digest`) so the assistant

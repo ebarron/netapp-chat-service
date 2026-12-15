@@ -12,7 +12,7 @@ export interface ChatAPI {
   get(path: string): Promise<any>;
 
   /** POST request — returns parsed JSON. */
-  post(path: string, data?: any): Promise<any>;
+  post(path: string, data?: any, signal?: AbortSignal): Promise<any>;
 
   /** DELETE request — returns parsed JSON. */
   delete(path: string, data?: any): Promise<any>;
@@ -38,11 +38,12 @@ export function createChatAPI(baseURL: string, options?: {
 }): ChatAPI {
   const { headers = {}, credentials = 'include' } = options ?? {};
 
-  async function request(method: string, path: string, data?: any): Promise<any> {
+  async function request(method: string, path: string, data?: any, signal?: AbortSignal): Promise<any> {
     const url = `${baseURL}${path}`;
     const init: RequestInit = {
       method,
       credentials,
+      signal,
       headers: {
         'Content-Type': 'application/json',
         ...headers,
@@ -62,7 +63,7 @@ export function createChatAPI(baseURL: string, options?: {
   return {
     baseURL,
     get: (path) => request('GET', path),
-    post: (path, data) => request('POST', path, data),
+    post: (path, data, signal) => request('POST', path, data, signal),
     delete: (path, data) => request('DELETE', path, data),
     stream: (path, body, signal) =>
       fetch(`${baseURL}${path}`, {

@@ -250,6 +250,7 @@ type Agent struct {
 	// It returns true if approved. If nil, ask-mode tools are auto-approved.
 	ApprovalFunc       func(capID, toolName string, tc llm.ToolCall) bool
 	serverApprovalFunc func(capID, serverID string, tc llm.ToolCall) bool
+	boundApprovalFunc  func(context.Context, ApprovalRequest) bool
 	toolCatalog        []mcpclient.ToolRoute
 	// InternalTools are handled locally by the agent, not routed through MCP.
 	// Keyed by tool name.
@@ -390,6 +391,23 @@ func WithApprovalFunc(fn func(capID, toolName string, tc llm.ToolCall) bool) Opt
 // callback. It takes precedence over the legacy ApprovalFunc.
 func WithServerApprovalFunc(fn func(capID, serverID string, tc llm.ToolCall) bool) Option {
 	return func(a *Agent) { a.serverApprovalFunc = fn }
+}
+
+// ApprovalRequest describes the exact call selected by the agent. OriginalName
+// and ServerID come from its bound route, not from the provider-facing ID.
+type ApprovalRequest struct {
+	Capability      string
+	ServerID        string
+	OriginalName    string
+	DestructiveHint bool
+	Call            llm.ToolCall
+}
+
+// WithBoundApprovalFunc exposes the resolved route and a copy of the proposed
+// call. When non-nil, it takes precedence over both older approval callbacks.
+// Callbacks can run concurrently for different calls in a tool round.
+func WithBoundApprovalFunc(fn func(context.Context, ApprovalRequest) bool) Option {
+	return func(a *Agent) { a.boundApprovalFunc = fn }
 }
 
 // WithToolCatalog uses a shared snapshot when the host builds its capability
@@ -609,7 +627,7 @@ func (a *Agent) Run(ctx context.Context, messages []llm.Message, emit func(Event
 					if ev.ToolCall != nil {
 						a.Logger.Info("llm requested tool",
 							"iteration", iteration+1,
-							"tool", ev.ToolCall.Name, "args", ev.ToolCall.Input, "elapsed", time.Since(llmStart).Round(time.Millisecond),
+							"tool", ev.ToolCall.Name, "tool_call_id", ev.ToolCall.ID, "elapsed", time.Since(llmStart).Round(time.Millisecond),
 						)
 						tc := *ev.ToolCall
 						tc.Input = bytes.Clone(tc.Input)
@@ -840,7 +858,7 @@ func (a *Agent) Run(ctx context.Context, messages []llm.Message, emit func(Event
 					state, ok := a.CapStates[capID]
 					needsApproval := ok && (state == capability.StateAsk ||
 						(state == capability.StateAskOnWrite && !route.Definition.ReadOnlyHint))
-					if needsApproval && !a.approveTool(capID, route.ServerID, tc) {
+					if needsApproval && !a.approveTool(ctx, capID, route, tc) {
 						tr.events = append(tr.events, Event{
 							Type:       EventToolError,
 							ToolName:   tc.Name,
@@ -867,11 +885,10 @@ func (a *Agent) Run(ctx context.Context, messages []llm.Message, emit func(Event
 
 				result, err := route.CallTool(ctx, tc)
 				if err != nil {
-					a.Logger.Warn("tool call failed",
-						"tool", tc.Name,
-						"error", err,
-						"iteration", iteration,
-					)
+					// Remote error text can echo the original arguments. Keep
+					// diagnostics in the tool result, not in application logs.
+					a.Logger.Warn("MCP tool call failed", "tool", route.OriginalName,
+						"server_id", route.ServerID, "tool_call_id", tc.ID, "iteration", iteration)
 					tr.events = append(tr.events, Event{
 						Type:     EventToolError,
 						ToolName: tc.Name,
@@ -1660,15 +1677,21 @@ func marshalToolInput(input json.RawMessage) string {
 	return string(input)
 }
 
-func (a *Agent) approveTool(capID, serverID string, tc llm.ToolCall) bool {
-	if a.serverApprovalFunc == nil && a.ApprovalFunc == nil {
+func (a *Agent) approveTool(ctx context.Context, capID string, route mcpclient.ToolRoute, tc llm.ToolCall) bool {
+	if a.boundApprovalFunc == nil && a.serverApprovalFunc == nil && a.ApprovalFunc == nil {
 		return true // preserve the behavior of embedded callers without an approval handler
 	}
 	// The callback may inspect the proposed arguments, but may not modify
 	// the input that was offered for approval.
 	tc.Input = bytes.Clone(tc.Input)
+	if a.boundApprovalFunc != nil {
+		return a.boundApprovalFunc(ctx, ApprovalRequest{
+			Capability: capID, ServerID: route.ServerID, OriginalName: route.OriginalName,
+			DestructiveHint: route.Definition.DestructiveHint, Call: tc,
+		})
+	}
 	if a.serverApprovalFunc != nil {
-		return a.serverApprovalFunc(capID, serverID, tc)
+		return a.serverApprovalFunc(capID, route.ServerID, tc)
 	}
 	return a.ApprovalFunc(capID, tc.Name, tc)
 }

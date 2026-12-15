@@ -37,6 +37,7 @@ export type {
 
 // Hook
 export { useChatPanel } from './useChatPanel';
+export type { ApprovalDetails, ApprovalReceipt } from './approval';
 
 // Types
 export type {

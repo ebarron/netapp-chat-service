@@ -175,6 +175,7 @@ All endpoints are prefixed with a configurable base path (default `/api/chat/`).
 | `PUT` | `/api/chat/capabilities` | Update capability states |
 | `POST` | `/api/chat/approve` | Approve a pending tool execution |
 | `POST` | `/api/chat/deny` | Deny a pending tool execution |
+| `GET` | `/api/chat/approval-receipts` | Recover negotiated decisions for an existing session |
 | `POST` | `/api/chat/stop` | Cancel ongoing stream |
 | `DELETE` | `/api/chat/session` | Clear current session |
 
@@ -204,10 +205,14 @@ The `canvas_tabs` field is optional. When present, the LLM receives context abou
 | `tool_result` | Tool execution completed |
 | `tool_error` | Tool execution failed |
 | `tool_approval_required` | Pause for user approval (ask-mode) |
+| `approval_decision` | A server-confirmed approval or denial (opt-in) |
 | `text_clear` | Clear accumulated text buffer (emitted before canvas events) |
 | `canvas_open` | Open content in canvas tab (object-detail or dashboard) |
 | `error` | Fatal error, stream stops |
 | `done` | Stream complete (includes session_id) |
+
+See [Tool confirmation and decision receipts](approval-receipts.md) for wire
+negotiation, backward compatibility, and authenticated actor integration.
 
 ### 5.4 Auth Integration
 

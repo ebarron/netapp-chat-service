@@ -4,6 +4,22 @@ All notable changes to `@edjbarron/netapp-chat-component` are documented in this
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-15
+
+### Added
+- Confirmation dialogs can show the resolved action and target or warn that
+  an unidentified action may be destructive. Cancel receives initial focus;
+  Escape and outside clicks no longer make a decision.
+- With a compatible backend, the transcript displays server-confirmed
+  approvals and denials separately from tool results. The UI can reconcile a
+  lost decision response without recording the same receipt twice.
+- `historyStorageKey` on `ChatPanel`, `ChatAppShell`, and `useChatPanel` opts
+  into restoring recent messages and receipts on reload in the same tab.
+
+### Compatibility
+- Legacy backends still support approve and deny without receipts. Hosts
+  that omit `historyStorageKey` retain the existing reload behavior.
+
 ## [0.6.2] - 2026-12-14
 
 ### Compatibility

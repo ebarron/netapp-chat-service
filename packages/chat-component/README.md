@@ -14,6 +14,11 @@ beside the chat.
 - **Batteries-included assistant UI.** Streaming responses, read-only/read-write
   mode toggle, MCP capability controls, tool-status cards, and action-approval
   gating — all wired to the backend contract out of the box.
+- **Action confirmation and receipts.** When supported by the backend, the
+  dialog uses the resolved action and target, and the transcript records the
+  server's decision separately from the tool outcome. Set a per-user
+  `historyStorageKey` to restore them on reload in the same tab. Older backends
+  still support approve and deny without receipts.
 - **A canvas, not just a chat.** Render engine-driven charts, dashboards, and
   object views beside the conversation, or portal your **own** pages into a canvas
   tab while the assistant stays aware of what's on screen.
